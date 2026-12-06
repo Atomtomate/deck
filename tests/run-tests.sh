@@ -355,6 +355,181 @@ check "with a Manager from an earlier run: no Hinweis (exit $rc)" grep -q "^Erge
 check "the installed Manager is kept" grep -q "die vorhandene Version bleibt" "$ROOT/run4h.log"
 run_setup "$SCRIPT" "$ROOT/run4c.log"   # back to a clean state for the next tests
 
+echo "== Test 4d: too little space (a fake full disk), and freeing it by uninstalling a game"
+# Stand-ins: df answers with the free space written in $FAKE_DF/{home,sd}; steam "uninstalls"
+# (deletes the manifest and the game folder and gives its size back to its drive); kdialog
+# answers the game list from KDIALOG_CHECKLIST (CANCEL = "Abbrechen"); dbus-send logs.
+STUBS2="$ROOT/stubs-space"; FAKE_DF="$ROOT/df"; mkdir -p "$STUBS2" "$FAKE_DF"
+cat >"$STUBS2/df" <<'EOF'
+#!/bin/bash
+[ "$1" = -Pk ] || exec /bin/df "$@"
+m=home mp=/home
+case "$2" in "$FAKE_SD"*) m=sd mp=/run/media/sdcard ;; esac
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "/dev/fake-$m 100000000 1 $(cat "$FAKE_DF_DIR/$m") 50% $mp"
+EOF
+cat >"$STUBS2/kdialog" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >>"$STUB_LOG/kdialog.log"; printf 'kdialog %s\n' "$*" >>"$STUB_LOG/calls.log"
+case " $* " in
+  *" --progressbar "*) echo "org.kde.kdialog-4242 /ProgressDialog"; exit 0 ;;
+  *" --checklist "*) [ "${KDIALOG_CHECKLIST:-CANCEL}" = CANCEL ] && exit 1
+                     printf '%s\n' $KDIALOG_CHECKLIST; exit 0 ;;
+  *" --yesno "*) exit 1 ;;   # "OK", not the guide
+esac
+exit 0
+EOF
+cat >"$STUBS2/dbus-send" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >>"$STUB_LOG/dbus.log"; printf 'dbus-send %s\n' "$*" >>"$STUB_LOG/calls.log"
+EOF
+cat >"$STUBS2/steam" <<'EOF'
+#!/usr/bin/env python3
+import os, re, shutil, sys
+url = sys.argv[-1]
+open(os.environ["STUB_LOG"] + "/steam.log", "a").write(url + "\n")
+m = re.match(r"steam://uninstall/(\d+)$", url)
+if not m or os.environ.get("FAKE_STEAM_REFUSE") == "1":
+    sys.exit(0)
+for lib in os.environ["FAKE_LIBS"].split(":"):
+    f = os.path.join(lib, "steamapps", "appmanifest_%s.acf" % m.group(1))
+    if os.path.exists(f):
+        t = open(f, encoding="utf-8").read()
+        kb = int(re.search(r'"SizeOnDisk"\s+"(\d+)"', t).group(1)) // 1024
+        inst = re.search(r'"installdir"\s+"([^"]+)"', t).group(1)
+        shutil.rmtree(os.path.join(lib, "steamapps", "common", inst), ignore_errors=True)
+        os.remove(f)
+        drive = os.path.join(os.environ["FAKE_DF_DIR"], "sd" if lib.startswith(os.environ["FAKE_SD"]) else "home")
+        free = int(open(drive).read())
+        open(drive, "w").write(str(free + kb))
+EOF
+cp "$ROOT/stubs/xdg-open" "$STUBS2/xdg-open"
+chmod +x "$STUBS2"/*
+
+make_games() {  # a home library and the SD card's, a few games, a tool, a last-played date
+  rm -rf "$STEAM/steamapps"/appmanifest_*.acf "$STEAM/steamapps/common" "$STEAM/userdata" \
+         "$SD/steamapps"/appmanifest_*.acf "$SD/steamapps/common"
+  mkdir -p "$STEAM/steamapps/common" "$SD/steamapps/common"
+  printf '"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"%s"\n\t}\n\t"1"\n\t{\n\t\t"path"\t\t"%s"\n\t}\n}\n' \
+    "$STEAM" "$SD" >"$STEAM/steamapps/libraryfolders.vdf"
+  game() {  # game <library> <appid> <name> <installdir> <size in KB>
+    mkdir -p "$1/steamapps/common/$4" && echo x >"$1/steamapps/common/$4/game.bin"
+    printf '"AppState"\n{\n\t"appid"\t\t"%s"\n\t"name"\t\t"%s"\n\t"StateFlags"\t\t"4"\n\t"installdir"\t\t"%s"\n\t"SizeOnDisk"\t\t"%s"\n}\n' \
+      "$2" "$3" "$4" "$(( $5 * 1024 ))" >"$1/steamapps/appmanifest_$2.acf"
+  }
+  game "$STEAM" 1001 "Großes Spiel" "Big Game" 20971520            # 20 GB
+  game "$STEAM" 1002 "Kleines Spiel" "Small Game" 2097152           # 2 GB
+  game "$STEAM" 1493710 "Proton Experimental" "Proton - Experimental" 1048576
+  game "$SD" 2001 "Spiel auf der SD-Karte" "SD Game" 10485760
+  mkdir -p "$STEAM/userdata/123/config" "$STEAM/userdata/123/1001/remote"
+  printf '"UserLocalConfigStore"\n{\n"Software"\n{\n"Valve"\n{\n"Steam"\n{\n"apps"\n{\n"1001"\n{\n"LastPlayed"\t"1741000000"\n}\n}\n}\n}\n}\n}\n' \
+    >"$STEAM/userdata/123/config/localconfig.vdf"
+}
+run_space() {  # run_space <logfile> <free KB at home> <free KB on the SD card> [VAR=value...]
+  local log="$1"
+  echo "$2" >"$FAKE_DF/home"; echo "$3" >"$FAKE_DF/sd"; shift 3
+  rm -f "$ROOT"/kdialog.log "$ROOT"/dbus.log "$ROOT"/steam.log "$ROOT"/calls.log "$ROOT"/xdg-open.log
+  env -i HOME="$FAKE_HOME" PATH="$STUBS2:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 DISPLAY=:99 TZ=UTC \
+    STUB_LOG="$ROOT" FAKE_DF_DIR="$FAKE_DF" FAKE_SD="$SD" FAKE_LIBS="$STEAM:$SD" \
+    WOWUP_SEARCH_ROOTS="$FAKE_HOME:$SD" WOWUP_NO_START=1 WOWUP_NO_POPUPS=0 WOWUP_UNINSTALL_WAIT=4 \
+    "$@" bash "$SCRIPT" >"$log" 2>&1
+}
+before() {  # before <first pattern> <second pattern>: both in calls.log, the first one earlier
+  local a b
+  a="$(grep -n -m1 -F -- "$1" "$ROOT/calls.log" | cut -d: -f1)"
+  b="$(grep -n -m1 -F -- "$2" "$ROOT/calls.log" | cut -d: -f1)"
+  [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]
+}
+make_games
+
+# The checks as they were, without any dialog
+run_space "$ROOT/run4i.log" 500000 50000000 WOWUP_NO_POPUPS=1; rc=$?
+check "home under 1 GB free stops the setup (exit $rc)" test "$rc" -eq 1
+check "  with the German message and code SPACE" \
+  bash -c "grep -q 'zu wenig Speicherplatz frei' '$ROOT/run4i.log' && grep -q 'Fehlercode: SPACE' '$ROOT/run4i.log'"
+check "  before anything is downloaded" bash -c "! grep -q 'Schritt 2 von 6' '$ROOT/run4i.log'"
+check "  the report says how much was free" bash -c "grep -q '^Ergebnis: FEHLER (exit 1)$' '$REPORT' && grep -q 'Zu wenig Platz frei: 0,5 GB frei, gebraucht werden 1,0 GB' '$REPORT'"
+run_space "$ROOT/run4j.log" 2000000 50000000 WOWUP_NO_POPUPS=1; rc=$?
+check "under 3.5 GB for the voices: the setup still finishes (exit $rc)" test "$rc" -eq 0
+check "  with the Hinweis SPOKEN-SPACE" grep -q '^Ergebnis: OK mit Hinweisen (SPOKEN-SPACE)$' "$REPORT"
+
+# Home full: the player picks a game, Steam uninstalls it, the setup goes on
+run_space "$ROOT/run4k.log" 500000 50000000 KDIALOG_CHECKLIST=1001; rc=$?
+check "home full, a game picked: the setup goes on and finishes (exit $rc)" \
+  bash -c "[ $rc -eq 0 ] && grep -q '^Ergebnis: OK$' '$REPORT'"
+check "  the question says why and how much is free" \
+  grep -q "Für die Einrichtung ist auf dem Steam Deck zu wenig Platz frei (frei: 0,5 GB, gebraucht: 1,0 GB)\.$" "$ROOT/kdialog.log"
+check "  and that the games can be installed again" \
+  grep -q "^Du kannst dafür ein oder zwei Spiele deinstallieren. Du kannst sie später jederzeit wieder aus deiner Steam-Bibliothek installieren.$" "$ROOT/kdialog.log"
+check "  a list to pick from, and the text says to click „OK“" bash -c "grep -q -- '--geometry 820x480 --separate-output --checklist' '$ROOT/kdialog.log' && grep -q '^Klicke die Spiele an, die weg dürfen (sie werden dann farbig markiert), und danach auf „OK“. 1001 ' '$ROOT/kdialog.log'"
+check "  the biggest game first, with size, last played and cloud saves" \
+  grep -q "1001 Großes Spiel – 20,0 GB, zuletzt gespielt 03.2025, Spielstände in der Steam Cloud off 1002 Kleines Spiel – 2,0 GB, nie gespielt off$" "$ROOT/kdialog.log"
+check "  Proton (a tool) is not offered" bash -c "! grep -q 'Proton' '$ROOT/kdialog.log'"
+check "  the SD card's game is not offered (it would free the wrong drive)" bash -c "! grep -q 'SD-Karte' '$ROOT/kdialog.log'"
+check "  Steam was asked to uninstall the picked game, and only that one" \
+  bash -c "[ \"\$(cat '$ROOT/steam.log')\" = 'steam://uninstall/1001' ]"
+check "  the game is gone, the others stay" \
+  bash -c "[ ! -e '$STEAM/steamapps/appmanifest_1001.acf' ] && [ -e '$STEAM/steamapps/appmanifest_1002.acf' ] && [ -e '$SD/steamapps/appmanifest_2001.acf' ]"
+check "  the report names the uninstalled game" grep -q "Deinstalliert, um Platz zu schaffen: Großes Spiel (Steam-App 1001)" "$REPORT"
+
+make_games
+run_space "$ROOT/run4l.log" 500000 50000000 KDIALOG_CHECKLIST=CANCEL; rc=$?
+check "home full, „Abbrechen“: stops with SPACE, nothing uninstalled (exit $rc)" \
+  bash -c "[ $rc -eq 1 ] && grep -q 'Fehlercode: SPACE' '$ROOT/run4l.log' && [ ! -e '$ROOT/steam.log' ]"
+run_space "$ROOT/run4m.log" 500000 50000000 KDIALOG_CHECKLIST=1002 FAKE_STEAM_REFUSE=1; rc=$?
+check "Steam does not uninstall: stops with SPACE after waiting (exit $rc)" \
+  bash -c "[ $rc -eq 1 ] && grep -q '„Kleines Spiel“ wurde nicht deinstalliert' '$ROOT/run4m.log' && [ -e '$STEAM/steamapps/appmanifest_1002.acf' ]"
+check "  it asks a second time, then gives up" test "$(grep -c -- '--checklist' "$ROOT/kdialog.log")" -eq 2
+rm -f "$STEAM/steamapps"/appmanifest_100[12].acf
+run_space "$ROOT/run4n.log" 500000 50000000 KDIALOG_CHECKLIST=2001; rc=$?
+check "home full, games only on the SD card: no list, stops with SPACE (exit $rc)" \
+  bash -c "[ $rc -eq 1 ] && ! grep -q -- '--checklist' '$ROOT/kdialog.log' && grep -q 'keine Steam-Spiele' '$ROOT/run4n.log'"
+
+# Short for the voices on WoW's drive: the same offer, the voices' reason
+make_games
+run_space "$ROOT/run4o.log" 2000000 50000000 KDIALOG_CHECKLIST=1002; rc=$?
+check "voices short, a game picked: no Hinweis (exit $rc)" bash -c "[ $rc -eq 0 ] && grep -q '^Ergebnis: OK$' '$REPORT'"
+check "  the question names the German voices" \
+  grep -q "Für die deutschen Stimmen ist auf dem Laufwerk mit World of Warcraft zu wenig Platz frei (frei: 1,9 GB, gebraucht: 3,3 GB)" "$ROOT/kdialog.log"
+make_games
+run_space "$ROOT/run4p.log" 2000000 50000000 KDIALOG_CHECKLIST=CANCEL; rc=$?
+check "voices short, „Abbrechen“: finishes with the Hinweis SPOKEN-SPACE (exit $rc)" \
+  bash -c "[ $rc -eq 0 ] && grep -q '^Ergebnis: OK mit Hinweisen (SPOKEN-SPACE)$' '$REPORT'"
+
+echo "== Test 4e: a progress window instead of the terminal"
+run_space "$ROOT/run4q.log" 50000000 50000000 WOWUP_GUI=1; rc=$?
+check "setup finishes (exit $rc)" test "$rc" -eq 0
+check "progress window with 6 steps opened" grep -q -- "--title WowUp-Einrichtung --progressbar Die Einrichtung startet … 6" "$ROOT/kdialog.log"
+check "it talks to the window kdialog named" grep -q -- "--dest=org.kde.kdialog-4242 /ProgressDialog" "$ROOT/dbus.log"
+check "every step is shown in it, its number on a line of its own" \
+  bash -c "for n in 1 2 3 4 5; do grep -qx \".*setLabelText string:Schritt \$n von 6\" '$ROOT/dbus.log' || exit 1; done"
+check "  e.g. step 2's text on the next line" grep -qx "WowUp und der Spoken Manager (für die deutschen Stimmen) werden heruntergeladen …" "$ROOT/dbus.log"
+check "its Cancel button (which would do nothing) is hidden" grep -q "ProgressDialog.showCancelButton boolean:false" "$ROOT/dbus.log"
+check "the bar moves step by step to the end" \
+  bash -c "grep -q 'string:value variant:int32:3' '$ROOT/dbus.log' && grep -q 'string:value variant:int32:6' '$ROOT/dbus.log'"
+check "it closes before the closing message" before "ProgressDialog.close" "--yesno"
+check "no line about closing a black window" bash -c "! grep -q 'schwarze Fenster' '$ROOT/run4q.log'"
+make_games
+run_space "$ROOT/run4r.log" 500000 50000000 WOWUP_GUI=1 KDIALOG_CHECKLIST=1001; rc=$?
+check "freeing space with the window open: setup finishes (exit $rc)" test "$rc" -eq 0
+check "  while the question is open, the window says why" \
+  grep -qx ".*setLabelText string:Für die Einrichtung ist auf dem Steam Deck zu wenig Platz frei\." "$ROOT/dbus.log"
+check "  then it tells the player to confirm in Steam, on two lines" bash -c "grep -qx '.*setLabelText string:Steam fragt jetzt, ob „Großes Spiel“ deinstalliert werden soll\.' '$ROOT/dbus.log' && grep -qx 'Bitte dort auf „Deinstallieren“ klicken\.' '$ROOT/dbus.log'"
+run_space "$ROOT/run4s.log" 500000 50000000 WOWUP_GUI=1 KDIALOG_CHECKLIST=CANCEL; rc=$?
+check "an error closes the window before the error message (exit $rc)" \
+  bash -c "[ $rc -eq 1 ] && grep -q 'ProgressDialog.close' '$ROOT/calls.log'"
+check "  in that order" before "ProgressDialog.close" "--error"
+NOKD="$ROOT/stubs-nokdialog"; mkdir -p "$NOKD"
+printf '#!/bin/bash\nprintf "%%s\\n" "$*" >>"%s/konsole.log"\n' "$ROOT" >"$NOKD/konsole" && chmod +x "$NOKD/konsole"
+rm -f "$ROOT/konsole.log"
+env -i HOME="$FAKE_HOME" PATH="$NOKD:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 DISPLAY=:99 \
+  WOWUP_GUI=1 WOWUP_NO_START=1 bash "$SCRIPT" >"$ROOT/run4t.log" 2>&1
+check "without kdialog the setup moves into a terminal window" grep -qx -- "--hold -e bash $SCRIPT" "$ROOT/konsole.log"
+# clean state for the next tests
+rm -rf "$STEAM/steamapps"/appmanifest_*.acf "$STEAM/steamapps/common" "$STEAM/userdata" "$STEAM/steamapps/libraryfolders.vdf" \
+       "$SD/steamapps"/appmanifest_*.acf "$SD/steamapps/common"
+run_setup "$SCRIPT" "$ROOT/run4u.log"
+
 echo "== Test 5: a second setup while one is running"
 ( exec 9>"$STATE/lock"; flock 9; sleep 8 ) &
 sleep 1
@@ -408,6 +583,8 @@ PY
 }
 launch "http://127.0.0.1:8765/install-wowup.sh" "$ROOT/run8a.log"
 check "launcher downloads and runs the setup" grep -q "Schritt 4 von 6" "$ROOT/run8a.log"
+check "launcher opens no terminal: the setup shows a progress window" \
+  bash -c "grep -qx 'Terminal=false' '$LAUNCHER' && grep -q '^Exec=bash -c .* then WOWUP_GUI=1 bash /tmp/wowup-setup.sh; else kdialog ' '$LAUNCHER'"
 check "launcher fetches the newest release's install-wowup.sh" \
   grep -q "^Exec=.* -o /tmp/wowup-setup.sh 'https://github.com/Atomtomate/deck/releases/latest/download/install-wowup.sh' " "$LAUNCHER"
 check "launcher URL is safe in a .desktop file (no % \" \` \$ \\)" \

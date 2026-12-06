@@ -53,6 +53,8 @@ stub kdialog "$MENU_STUB"
 stub zenity "$MENU_STUB"
 stub xdg-open 'exit 0'
 stub konsole 'exit 0'
+stub setup-shell 'exit 0'
+export SETUP_SHELL="$BIN/setup-shell"
 stub qdbus '[ -z "${QDBUS_FAIL:-}" ] || exit 1; printf "%s" "$4" >"'"$LOGS"'/clip-qdbus"; exit 0'
 stub xclip 'cat >"'"$LOGS"'/clip-xclip"; exit 0'
 for h in wowup-start.sh spoken-start.sh; do
@@ -151,15 +153,16 @@ check "Addons: no clipboard -> no import steps claimed" bash -c "! grep -q 'Die 
 # --- Alles prüfen und reparieren ---------------------------------------------------------------
 reset
 run 5 7
-check "Prüfen: konsole started" logged konsole.log "^--hold -e bash -c "
-check "Prüfen: command has the release URL" logged konsole.log "releases/latest/download/install-wowup.sh"
-check "Prüfen: command checks the END marker" logged konsole.log "grep -qx '# WOWUP-SETUP-END' /tmp/wowup-setup.sh"
-desktop_url_used() {
-  local u
-  u="$(grep -o "'https://[^']*install-wowup.sh'" "$HERE/../WowUp-installieren.desktop" | head -n 1 | tr -d "'")"
-  [ -n "$u" ] && grep -q -F "$u" "$LOGS/konsole.log"
+check "Prüfen: setup started without a terminal window" logged setup-shell.log "^-c "
+check "Prüfen: with the progress window" logged setup-shell.log "WOWUP_GUI=1 bash /tmp/wowup-setup.sh"
+check "Prüfen: command has the release URL" logged setup-shell.log "releases/latest/download/install-wowup.sh"
+check "Prüfen: command checks the END marker" logged setup-shell.log "grep -qx '# WOWUP-SETUP-END' /tmp/wowup-setup.sh"
+same_as_launcher() {  # the helper runs exactly the command of WowUp-installieren.desktop
+  local cmd
+  cmd="$(sed -n 's/^Exec=bash -c "\(.*\)"$/\1/p' "$HERE/../WowUp-installieren.desktop")"
+  [ -n "$cmd" ] && grep -qxF -- "-c $cmd" "$LOGS/setup-shell.log"
 }
-check "Prüfen: URL is the one of WowUp-installieren.desktop" desktop_url_used
+check "Prüfen: exactly the command of WowUp-installieren.desktop" same_as_launcher
 
 # --- Hilfe anfordern ---------------------------------------------------------------------------
 reset

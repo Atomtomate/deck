@@ -30,8 +30,10 @@ TITLE="WoW-Helfer"
 MENU_WIDTH="${MENU_WIDTH:-640}"
 MENU_HEIGHT="${MENU_HEIGHT:-460}"
 
-# The same command as the Exec line of WowUp-installieren.desktop (the URL has no ' or special characters)
-SETUP_CMD="rm -f /tmp/wowup-setup.sh; if curl -fsSL --retry 3 --connect-timeout 20 --max-time 120 -o /tmp/wowup-setup.sh '$SETUP_URL' && grep -qx '# WOWUP-SETUP-END' /tmp/wowup-setup.sh; then bash /tmp/wowup-setup.sh; else echo 'Die Einrichtung konnte nicht geladen werden. Bitte prüfe die Internetverbindung und versuche es noch einmal.'; fi"
+# The same command as the Exec line of WowUp-installieren.desktop (the URL has no ' or special
+# characters): the setup then shows a progress window, or a terminal where kdialog is missing
+SETUP_CMD="rm -f /tmp/wowup-setup.sh; if curl -fsSL --retry 3 --connect-timeout 20 --max-time 120 -o /tmp/wowup-setup.sh '$SETUP_URL' && grep -qx '# WOWUP-SETUP-END' /tmp/wowup-setup.sh; then WOWUP_GUI=1 bash /tmp/wowup-setup.sh; else kdialog --title WowUp-Einrichtung --error 'Die Einrichtung konnte nicht geladen werden. Bitte prüfe die Internetverbindung und versuche es noch einmal.' || konsole --hold -e echo 'Die Einrichtung konnte nicht geladen werden. Bitte prüfe die Internetverbindung und versuche es noch einmal.'; fi"
+SETUP_SHELL="${SETUP_SHELL:-bash}"
 
 T_PROMPT="Was möchtest du tun?"
 T_ADDONS="Addons in WowUp übernehmen"
@@ -177,7 +179,7 @@ main() {
       2) detach xdg-open "$GUIDE_URL" ;;
       3) detach "$LAUNCHER" ;;
       4) detach "$SPOKEN_LAUNCHER" ;;
-      5) detach konsole --hold -e bash -c "$SETUP_CMD" ;;
+      5) detach "$SETUP_SHELL" -c "$SETUP_CMD" ;;
       6) do_help ;;
       *) break ;;
     esac

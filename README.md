@@ -19,11 +19,23 @@ Everything the player sees is in German.
 
 The player opens the picture guide, **https://atomtomate.github.io/deck/** (`docs/`, served by
 GitHub Pages), and follows its six steps. Its download button fetches
-`WowUp-installieren.desktop` from the newest release. Double-clicking it opens a terminal that
-downloads the newest release's `install-wowup.sh` and runs it, but only if its last line is
-`# WOWUP-SETUP-END` (so a cut-off download or an error page never runs). Fixing the script and
-publishing a new release is therefore enough: running the same launcher again, or "Alles prüfen
-und reparieren" in the WoW-Helfer, picks up the fix.
+`WowUp-installieren.desktop` from the newest release. Double-clicking it downloads the newest
+release's `install-wowup.sh` and runs it, but only if its last line is `# WOWUP-SETUP-END` (so a
+cut-off download or an error page never runs). Fixing the script and publishing a new release is
+therefore enough: running the same launcher again, or "Alles prüfen und reparieren" in the
+WoW-Helfer, picks up the fix.
+
+No terminal opens: the setup shows a small progress window (kdialog, driven over D-Bus) with
+"Schritt N von 6" and what it is doing, and its messages as popups. Where kdialog or D-Bus is
+missing it reopens itself in Konsole instead.
+
+When the home folder (setup) or the drive with World of Warcraft (German voices) is short of
+space, the setup offers the biggest installed Steam games on that drive in a list (size, last
+played, whether saves are in the Steam Cloud; kdialog's "checklist" has no tick boxes on Plasma 6,
+a click highlights a line, so the question says so). Each game the player picks goes through
+Steam's own uninstall (`steam://uninstall/<appid>`, so Steam asks once more); the setup waits for
+its manifest to disappear and measures again. Nothing is uninstalled unless picked, and
+cancelling just ends the setup (or skips the voices) with the usual message.
 
 The setup's closing message has a button "Anleitung mit Bildern" that opens the guide at the
 WowUp step; the helper links to the addon step. The page's sections have fixed ids
@@ -48,6 +60,6 @@ WowUp step; the helper links to the addon step. The page's sections have fixed i
 | `docs/` | the picture guide (German): `index.html`, screenshots in `img/` |
 | `helfer/` | the WoW-Helfer window (`wowup-helfer.sh`) and `embed.py` |
 | `server/` | the report receiver and its deploy script (see [server/README.md](server/README.md)) |
-| `tests/` | `run-tests.sh` (setup, launcher, guide button, call home, receiver, helper), `test-deploy.sh` (server deploy; needs Docker) |
+| `tests/` | `run-tests.sh` (setup, freeing space, progress window, launcher, guide button, call home, receiver, helper), `test-helfer.sh` (the WoW-Helfer window), `test-deploy.sh` (server deploy; needs Docker) |
 | `notes/addons.md` | why these addons, and what was left out |
 | `notes/companion.md` | where the Forever Friends addon and companion would fit in |

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# WowUp setup for the Steam Deck (SteamOS desktop mode)
+# WowUp setup for the Steam Deck (SteamOS desktop mode). Started by the launcher, it shows its
+# steps in a progress window (kdialog); started in a terminal, it prints them there.
 #
 # Runs from start to end without asking for anything:
 #   1. finds World of Warcraft (Proton/Wine prefixes in the home folder or on the SD card)
@@ -113,6 +114,10 @@ WOWUP_REPO="WowUp/WowUp"
 WOWUP_PINNED_VERSION=""   # e.g. "2.25.5" to install exactly that release; empty = newest release
 WOWUP_LANGUAGE="de"
 MIN_FREE_KB=1000000       # both AppImages, a temporary copy and some room to spare
+# When space is short, the setup offers to uninstall one or two big Steam games on that drive
+# (Steam does it, after its own question; they can be installed again from the library)
+STEAM_ROOT="${WOWUP_STEAM_ROOT:-$HOME/.local/share/Steam}"
+UNINSTALL_WAIT="${WOWUP_UNINSTALL_WAIT:-300}"   # seconds to wait for Steam to uninstall a game
 # Spoken Manager: its electron-builder update feed (a GitHub release that always has the newest)
 SPOKEN_FEED="https://github.com/rusty-key/spoken-wow/releases/download/manager-latest"
 SPOKEN_API="https://api.github.com/repos/rusty-key/spoken-wow/releases/tags/manager-latest"
@@ -185,6 +190,20 @@ T_START_OK="WowUp läuft."
 T_SPOKEN_START_OK="Der Spoken Manager läuft."
 T_CLOSE_WINDOW="Fertig! Dieses schwarze Fenster kannst du schließen, sobald du die Schritte oben erledigt hast."
 
+T_STARTING="Die Einrichtung startet …"
+T_SPACE_FOR_SETUP="Für die Einrichtung ist auf dem Steam Deck zu wenig Platz frei"
+T_SPACE_FOR_VOICES="Für die deutschen Stimmen ist auf dem Laufwerk mit World of Warcraft zu wenig Platz frei"
+T_SPACE_FREE_NEED=" (frei: %s, gebraucht: %s)."
+T_SPACE_ASK="\n\nDu kannst dafür ein oder zwei Spiele deinstallieren. Du kannst sie später jederzeit wieder aus deiner Steam-Bibliothek installieren.\n\nKlicke die Spiele an, die weg dürfen (sie werden dann farbig markiert), und danach auf „OK“."
+T_GAME_LAST="zuletzt gespielt %s"
+T_GAME_NEVER="nie gespielt"
+T_GAME_CLOUD="Spielstände in der Steam Cloud"
+T_SPACE_LOW="Zu wenig Platz frei: %s frei, gebraucht werden %s."
+T_SPACE_STEAM="Steam fragt jetzt, ob „%s“ deinstalliert werden soll.\nBitte dort auf „Deinstallieren“ klicken."
+T_SPACE_GONE="Deinstalliert, um Platz zu schaffen: %s (Steam-App %s)"
+T_SPACE_NOT_GONE="„%s“ wurde nicht deinstalliert (Steam hat nicht reagiert, oder es wurde abgebrochen)."
+T_SPACE_NO_GAMES="Auf diesem Laufwerk gibt es keine Steam-Spiele, die deinstalliert werden könnten."
+T_SPACE_DECLINED="Kein Spiel zum Deinstallieren ausgewählt."
 T_ERR_RUNNING="Die Einrichtung läuft schon in einem anderen Fenster.\n\nBitte warte, bis sie dort fertig ist."
 T_ERR_ROOT="Bitte starte die Einrichtung ganz normal per Doppelklick, nicht als Administrator."
 T_ERR_TOOLS="Auf diesem Gerät fehlen Programme, die die Einrichtung braucht (curl und python3)."
@@ -217,7 +236,7 @@ T_GUIDE_BUTTON="Anleitung mit Bildern"
 # =============================================================================
 # Helpers
 # =============================================================================
-say()  { printf '\n==> %b\n' "$1"; }
+say()  { printf '\n==> %b\n' "$1"; progress_step "$1"; }
 info() { printf '    %b\n' "$1"; }
 
 # popup <info|error> <text>: a window the player has to click away; terminal only if there is no display
@@ -270,12 +289,139 @@ popup_guide() {
   open_guide "$2"
 }
 
+# --- Progress window (the launcher starts the setup without a terminal) --------------------
+# kdialog's progress window, driven over D-Bus. PROGRESS is its "<bus name> <object path>".
+# Every call is best effort and short: if the window is gone, the setup just goes on.
+PROGRESS=""
+progress_open() {
+  [ "${GUI:-0}" = 1 ] || return 0
+  PROGRESS="$(kdialog --title "$T_TITLE" --progressbar "$(printf '%b' "$1")" 6 2>/dev/null 9>&-)" || PROGRESS=""
+  case "$PROGRESS" in *" /"*) ;; *) PROGRESS="" ;; esac
+  progress_call org.kde.kdialog.ProgressDialog.showCancelButton boolean:false
+}
+progress_call() {  # progress_call <dbus-send arguments after the object path...>
+  [ -n "$PROGRESS" ] || return 0
+  timeout 5 dbus-send --session --print-reply --dest="${PROGRESS%% *}" "${PROGRESS#* }" "$@" \
+    >/dev/null 2>&1 9>&- || true
+}
+progress_text() { progress_call org.kde.kdialog.ProgressDialog.setLabelText "string:$1"; }
+progress_value() {
+  progress_call org.freedesktop.DBus.Properties.Set string:org.kde.kdialog.ProgressDialog string:value "variant:int32:$1"
+}
+progress_close() { progress_call org.kde.kdialog.ProgressDialog.close; PROGRESS=""; }
+progress_step() {  # from say(): "Schritt N von 6: …" moves the bar to N-1 of 6 and shows the text
+  [ -n "$PROGRESS" ] || return 0
+  local text
+  text="$(printf '%b' "$1")"
+  case "$text" in
+    "Schritt "[1-6]" von 6: "*)
+      progress_value "$(( ${text:8:1} - 1 ))"
+      text="${text:0:15}"$'\n'"${text:17}" ;;
+  esac
+  progress_text "$text"
+}
+
+# --- Freeing space: uninstall one or two Steam games -------------------------------------
+free_kb()  { df -Pk "$1" 2>/dev/null | awk 'NR==2 {print $4}'; }
+mount_of() { df -Pk "$1" 2>/dev/null | awk 'NR==2 {print $6}'; }
+gb() { awk -v k="$1" 'BEGIN { printf "%.1f GB", k / 1048576 }' | tr . ,; }
+can_ask() {
+  [ "${WOWUP_NO_POPUPS:-0}" != 1 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] &&
+    { command -v kdialog >/dev/null 2>&1 || command -v zenity >/dev/null 2>&1; }
+}
+
+# pick_games <question> <games tsv>: the player picks games (kdialog: a click highlights a line,
+# zenity: tick boxes); prints the chosen appids, one per line. Fails on "Abbrechen" or a closed window.
+pick_games() {
+  local id name kb last cloud label k=() z=()
+  while IFS=$'\t' read -r id name kb last cloud _; do
+    label="$name – $(gb "$kb"), "
+    if [ "${last:-0}" -gt 0 ] 2>/dev/null; then
+      label="$label$(printf "$T_GAME_LAST" "$(date -d "@$last" '+%m.%Y')")"
+    else
+      label="$label$T_GAME_NEVER"
+    fi
+    [ "$cloud" = 1 ] && label="$label, $T_GAME_CLOUD"
+    k+=("$id" "$label" off)
+    z+=(FALSE "$id" "$label")
+  done <"$2"
+  if command -v kdialog >/dev/null 2>&1; then
+    # (kdialog keeps its own OK/Abbrechen buttons here, so the question says what OK does)
+    kdialog --title "$T_TITLE" --geometry 820x480 --separate-output --checklist "$(printf '%b' "$1")" \
+      "${k[@]}" 2>/dev/null 9>&-
+  else
+    zenity --list --checklist --title "$T_TITLE" --width 820 --height 480 --text "$(printf '%b' "$1")" \
+      --column "" --column Nr --column Spiel \
+      --hide-column 2 --print-column 2 --separator $'\n' "${z[@]}" 2>/dev/null 9>&-
+  fi
+}
+
+steam_uninstall() {  # steam_uninstall <appid> <name> <appmanifest>: Steam asks, then uninstalls
+  local waited=0 text
+  text="$(printf "$T_SPACE_STEAM" "$2")"
+  info "$text"
+  progress_text "$text"
+  if command -v steam >/dev/null 2>&1; then
+    (steam "steam://uninstall/$1" >/dev/null 2>&1 </dev/null 9>&- &)
+  else
+    (xdg-open "steam://uninstall/$1" >/dev/null 2>&1 </dev/null 9>&- &)
+  fi
+  while [ -e "$3" ] && [ "$waited" -lt "$UNINSTALL_WAIT" ]; do sleep 2; waited=$((waited + 2)); done
+  if [ -e "$3" ]; then
+    info "$(printf "$T_SPACE_NOT_GONE" "$2")"
+    return 1
+  fi
+  sleep 2   # Steam may still be deleting the last files
+  info "$(printf "$T_SPACE_GONE" "$2" "$1")"
+}
+
+# free_up_space <path> <KB needed> <reason>: if the drive with <path> has less free than needed,
+# offers the biggest installed Steam games on that same drive for uninstalling (two rounds at
+# most). 0 = enough space now (or unknown), 1 = still too little.
+free_up_space() {
+  local path="$1" need="$2" free mnt round id name kb last cloud lib manifest picked
+  free="$(free_kb "$path")"
+  [ -n "$free" ] && [ "$free" -lt "$need" ] 2>/dev/null || return 0
+  info "$(printf "$T_SPACE_LOW" "$(gb "$free")" "$(gb "$need")")"
+  can_ask || return 1
+  mnt="$(mount_of "$path")"
+  for round in 1 2; do
+    python3 "$PY" steam-games "$STEAM_ROOT" >"$WORK/games-all.tsv" 2>/dev/null || return 1
+    : >"$WORK/games.tsv"
+    while IFS=$'\t' read -r id name kb last cloud lib manifest; do
+      [ -n "$lib" ] && [ "$(mount_of "$lib")" = "$mnt" ] &&
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$kb" "$last" "$cloud" "$lib" "$manifest" >>"$WORK/games.tsv"
+    done <"$WORK/games-all.tsv"
+    head -n 8 "$WORK/games.tsv" >"$WORK/games-offer.tsv"   # the biggest ones
+    if [ ! -s "$WORK/games-offer.tsv" ]; then
+      info "$T_SPACE_NO_GAMES"
+      return 1
+    fi
+    progress_text "$(printf '%b' "$3")."
+    if ! picked="$(pick_games "$3$(printf "$T_SPACE_FREE_NEED" "$(gb "$free")" "$(gb "$need")")$T_SPACE_ASK" \
+                     "$WORK/games-offer.tsv")" || [ -z "$picked" ]; then
+      info "$T_SPACE_DECLINED"
+      return 1
+    fi
+    for id in $picked; do
+      [[ "$id" =~ ^[0-9]+$ ]] || continue
+      IFS=$'\t' read -r _ name _ _ _ _ manifest < <(awk -F'\t' -v id="$id" '$1 == id' "$WORK/games-offer.tsv")
+      [ -n "$manifest" ] && steam_uninstall "$id" "$name" "$manifest"
+    done
+    free="$(free_kb "$path")"
+    [ -n "$free" ] && [ "$free" -lt "$need" ] 2>/dev/null || return 0
+    info "$(printf "$T_SPACE_LOW" "$(gb "$free")" "$(gb "$need")")"
+  done
+  return 1
+}
+
 fail() {  # fail <German message> <short error code, so a photo of the message is enough>
   local how="$T_REPORT"
   say "FEHLER: $1\n    (Fehlercode: $2)"
   write_report 1
   if [ "$REPORT_SENT" = yes ]; then how="$T_REPORT_SENT"; elif [ "$REPORT_SENT" = queued ]; then how="$T_REPORT_QUEUED"; fi
   printf '%b\n' "${how#'\n\n'}"
+  progress_close
   popup error "$1\n\n(Fehlercode: $2)$how"
   exit 1
 }
@@ -965,6 +1111,269 @@ def cmd_bundle_install(zip_path, sha, addons_dir, backup_root):
         pass
 
 
+# --- Installed Steam games, for freeing space (the setup offers to uninstall one or two)
+# ---------------------------------------------------------------- VDF parser
+
+def _tokenize_vdf(text):
+    """Yield (kind, value) with kind in 'str', 'open', 'close'."""
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c in " \t\r\n﻿":
+            i += 1
+        elif c == "/" and text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j + 1
+        elif c == "{":
+            yield ("open", "{")
+            i += 1
+        elif c == "}":
+            yield ("close", "}")
+            i += 1
+        elif c == '"':
+            i += 1
+            buf = []
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    e = text[i + 1]
+                    if e == "n":
+                        buf.append("\n")
+                    elif e == "t":
+                        buf.append("\t")
+                    elif e == '"':
+                        buf.append('"')
+                    elif e == "\\":
+                        buf.append("\\")
+                    else:
+                        buf.append("\\" + e)
+                    i += 2
+                elif c == '"':
+                    i += 1
+                    break
+                else:
+                    buf.append(c)
+                    i += 1
+            yield ("str", "".join(buf))
+        else:
+            j = i
+            while j < n and text[j] not in " \t\r\n{}\"":
+                if text[j] == "/" and text.startswith("//", j):
+                    break
+                j += 1
+            if j == i:
+                j = i + 1
+            yield ("str", text[i:j])
+            i = j
+
+
+def parse_vdf(text):
+    """Parse Valve text KeyValues into nested dicts (last duplicate wins)."""
+    root = {}
+    stack = [root]
+    key = None
+    for kind, val in _tokenize_vdf(text):
+        if key is None:
+            if kind == "str":
+                key = val
+            elif kind == "close" and len(stack) > 1:
+                stack.pop()
+        else:
+            if kind == "open":
+                d = {}
+                stack[-1][key] = d
+                stack.append(d)
+            elif kind == "str":
+                stack[-1][key] = val
+            elif kind == "close" and len(stack) > 1:
+                stack.pop()
+            key = None
+    return root
+
+
+def get_ci(d, key, default=None):
+    """Case-insensitive dict lookup."""
+    if not isinstance(d, dict):
+        return default
+    if key in d:
+        return d[key]
+    lk = str(key).lower()
+    for k in d:
+        if str(k).lower() == lk:
+            return d[k]
+    return default
+
+
+# ------------------------------------------------------------------ helpers
+
+_EXCLUDED_APPIDS = set(str(x) for x in (
+    228980, 1070560, 1391110, 1628350, 4183110, 1493710, 1826330, 2180100,
+    2230260, 2348590, 2805730, 3658110, 961940, 1054830, 1113280, 1245040,
+    1420170, 1580130, 1887720, 858280, 930400, 250820))
+_EXCLUDED_NAME_RE = re.compile(
+    r"^(proton\b|steam linux runtime|steamworks common redistributables|steamvr)",
+    re.IGNORECASE)
+_WOW_RE = re.compile(r"world\s+of\s+warcraft|battle\.net", re.IGNORECASE)
+
+
+def _read_vdf_file(path):
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        return parse_vdf(raw.decode("utf-8", "replace"))
+    except Exception:
+        return {}
+
+
+def _to_int(v, default=0):
+    try:
+        return int(str(v).strip())
+    except Exception:
+        return default
+
+
+def _library_paths(steam_root):
+    paths = []
+    vdf = _read_vdf_file(os.path.join(steam_root, "steamapps", "libraryfolders.vdf"))
+    lf = get_ci(vdf, "libraryfolders")
+    if isinstance(lf, dict):
+        for k, v in lf.items():
+            if not str(k).isdigit():
+                continue
+            if isinstance(v, dict):
+                p = get_ci(v, "path")
+            else:
+                p = v
+            if isinstance(p, str) and p:
+                paths.append(p)
+    paths.append(steam_root)
+    out = []
+    seen = set()
+    for p in paths:
+        try:
+            if not os.path.isdir(p):
+                continue
+            rp = os.path.realpath(p)
+        except Exception:
+            continue
+        key = os.path.normcase(rp)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+    return out
+
+
+def _dir_size(path):
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        for fn in filenames:
+            try:
+                st = os.lstat(os.path.join(dirpath, fn))
+            except OSError:
+                continue
+            if (st.st_mode & 0o170000) == 0o100000:
+                total += st.st_size
+    return total
+
+
+def _userdata_dirs(steam_root):
+    base = os.path.join(steam_root, "userdata")
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    return [os.path.join(base, n) for n in names if os.path.isdir(os.path.join(base, n))]
+
+
+def _last_played_map(steam_root):
+    result = {}
+    for ud in _userdata_dirs(steam_root):
+        try:
+            d = _read_vdf_file(os.path.join(ud, "config", "localconfig.vdf"))
+            for key in ("UserLocalConfigStore", "Software", "Valve", "Steam"):
+                d = get_ci(d, key)
+            apps = get_ci(d, "apps")
+            if not isinstance(apps, dict):
+                continue
+            for appid, info in apps.items():
+                lp = _to_int(get_ci(info, "LastPlayed"))
+                if lp > result.get(str(appid), 0):
+                    result[str(appid)] = lp
+        except Exception:
+            continue
+    return result
+
+
+def _has_cloud(steam_root, appid):
+    for ud in _userdata_dirs(steam_root):
+        if os.path.isdir(os.path.join(ud, appid, "remote")):
+            return True
+    return False
+
+
+def _clean(s):
+    return re.sub(r"[\t\r\n]+", " ", str(s)).strip()
+
+
+def _scan_manifest(lib, mpath):
+    state = get_ci(_read_vdf_file(mpath), "AppState")
+    if not isinstance(state, dict):
+        return None
+    appid = str(get_ci(state, "appid", "")).strip()
+    if not appid.isdigit():
+        return None
+    name = _clean(get_ci(state, "name", "") or "")
+    installdir = str(get_ci(state, "installdir", "") or "")
+    if not (_to_int(get_ci(state, "StateFlags")) & 4):
+        return None
+    if appid in _EXCLUDED_APPIDS:
+        return None
+    if _EXCLUDED_NAME_RE.search(name):
+        return None
+    if _WOW_RE.search(name) or _WOW_RE.search(installdir):
+        return None
+    size = _to_int(get_ci(state, "SizeOnDisk"))
+    if size <= 0 and installdir and ".." not in installdir.replace("\\", "/").split("/"):
+        try:
+            size = _dir_size(os.path.join(lib, "steamapps", "common", installdir))
+        except Exception:
+            size = 0
+    if not name:
+        name = installdir or appid
+    return {"appid": appid, "name": name, "size_kb": size // 1024,
+            "library": lib, "manifest": mpath}
+
+
+def cmd_steam_games(steam_root):
+    games = []
+    for lib in _library_paths(steam_root):
+        sa = os.path.join(lib, "steamapps")
+        try:
+            files = sorted(os.listdir(sa))
+        except OSError:
+            continue
+        for fn in files:
+            if not (fn.startswith("appmanifest_") and fn.endswith(".acf")):
+                continue
+            try:
+                g = _scan_manifest(lib, os.path.join(sa, fn))
+            except Exception:
+                g = None
+            if g:
+                games.append(g)
+    played = _last_played_map(steam_root)
+    games.sort(key=lambda g: (-g["size_kb"], g["name"].lower(), g["appid"]))
+    for g in games:
+        print("\t".join([
+            g["appid"], g["name"], str(g["size_kb"]),
+            str(played.get(g["appid"], 0)),
+            "1" if _has_cloud(steam_root, g["appid"]) else "0",
+            _clean(g["library"]), _clean(g["manifest"]),
+        ]))
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(errors="surrogateescape")
     commands = {
@@ -981,6 +1390,7 @@ if __name__ == "__main__":
         "spoken-status": cmd_spoken_status,
         "bundle-list": cmd_bundle_list,
         "bundle-install": cmd_bundle_install,
+        "steam-games": cmd_steam_games,
     }
     commands[sys.argv[1]](*sys.argv[2:])
 PY
@@ -1238,8 +1648,10 @@ TITLE="WoW-Helfer"
 MENU_WIDTH="${MENU_WIDTH:-640}"
 MENU_HEIGHT="${MENU_HEIGHT:-460}"
 
-# The same command as the Exec line of WowUp-installieren.desktop (the URL has no ' or special characters)
-SETUP_CMD="rm -f /tmp/wowup-setup.sh; if curl -fsSL --retry 3 --connect-timeout 20 --max-time 120 -o /tmp/wowup-setup.sh '$SETUP_URL' && grep -qx '# WOWUP-SETUP-END' /tmp/wowup-setup.sh; then bash /tmp/wowup-setup.sh; else echo 'Die Einrichtung konnte nicht geladen werden. Bitte prüfe die Internetverbindung und versuche es noch einmal.'; fi"
+# The same command as the Exec line of WowUp-installieren.desktop (the URL has no ' or special
+# characters): the setup then shows a progress window, or a terminal where kdialog is missing
+SETUP_CMD="rm -f /tmp/wowup-setup.sh; if curl -fsSL --retry 3 --connect-timeout 20 --max-time 120 -o /tmp/wowup-setup.sh '$SETUP_URL' && grep -qx '# WOWUP-SETUP-END' /tmp/wowup-setup.sh; then WOWUP_GUI=1 bash /tmp/wowup-setup.sh; else kdialog --title WowUp-Einrichtung --error 'Die Einrichtung konnte nicht geladen werden. Bitte prüfe die Internetverbindung und versuche es noch einmal.' || konsole --hold -e echo 'Die Einrichtung konnte nicht geladen werden. Bitte prüfe die Internetverbindung und versuche es noch einmal.'; fi"
+SETUP_SHELL="${SETUP_SHELL:-bash}"
 
 T_PROMPT="Was möchtest du tun?"
 T_ADDONS="Addons in WowUp übernehmen"
@@ -1385,7 +1797,7 @@ main() {
       2) detach xdg-open "$GUIDE_URL" ;;
       3) detach "$LAUNCHER" ;;
       4) detach "$SPOKEN_LAUNCHER" ;;
-      5) detach konsole --hold -e bash -c "$SETUP_CMD" ;;
+      5) detach "$SETUP_SHELL" -c "$SETUP_CMD" ;;
       6) do_help ;;
       *) break ;;
     esac
@@ -1420,7 +1832,6 @@ move_old_shortcuts() {
 # German voices: the Manager's settings, its game list, the empty pack folders, a space check.
 # Problems become a "Hinweis"; WowUp works without this.
 setup_spoken() {
-  local free
   stop_spoken
   if ! python3 "$PY" spoken-config "$SPOKEN_CONFIG_DIR" "$FOREVER_DIR" "$ADDONS_DIR" "$SPOKEN_INFO" $SPOKEN_PACKS; then
     warn "$T_WARN_SPOKEN_SETUP" SPOKEN-SETTINGS
@@ -1433,10 +1844,7 @@ setup_spoken() {
     return 0
   fi
   echo 0 >"$STATE_DIR/spoken-pending"
-  free="$(df -Pk "$ADDONS_DIR" 2>/dev/null | awk 'NR==2 {print $4}')"
-  if [ -n "$free" ] && [ "$free" -lt "$SPOKEN_MIN_FREE_KB" ] 2>/dev/null; then
-    warn "$T_WARN_SPOKEN_SPACE" SPOKEN-SPACE
-  fi
+  free_up_space "$ADDONS_DIR" "$SPOKEN_MIN_FREE_KB" "$T_SPACE_FOR_VOICES" || warn "$T_WARN_SPOKEN_SPACE" SPOKEN-SPACE
   return 0
 }
 
@@ -1525,6 +1933,7 @@ write_report() {  # write_report <exit code>
 # EXIT trap: the report is written however the setup ends
 finish() {
   trap '' PIPE   # the terminal may be closed already
+  progress_close
   [ "$REPORT_WRITTEN" = 1 ] || write_report "$1"
   [ -n "$WORK" ] && rm -rf "$WORK"
 }
@@ -1592,6 +2001,19 @@ start_and_check_wowup() {
 # Main
 # =============================================================================
 WORK="" REPORT_WRITTEN=0 REPORT_SENT=off WARN_CODES="" WARN_TEXT="" SPOKEN_READY=0 SPOKEN_STARTED_AT=0
+
+# The launcher starts the setup without a terminal (WOWUP_GUI=1): then a progress window shows
+# the steps. Without kdialog it falls back to a terminal window, as before. (Before the lock,
+# so the terminal's copy can take it.)
+GUI=0
+if [ "${WOWUP_GUI:-0}" = 1 ] && [ "${WOWUP_NO_POPUPS:-0}" != 1 ]; then
+  if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v kdialog >/dev/null 2>&1 &&
+     command -v dbus-send >/dev/null 2>&1; then
+    GUI=1
+  elif command -v konsole >/dev/null 2>&1 && [ -z "${WOWUP_IN_KONSOLE:-}" ]; then
+    WOWUP_GUI=0 WOWUP_IN_KONSOLE=1 exec konsole --hold -e bash "$0"
+  fi
+fi
 if ! mkdir -p "$STATE_DIR" "$INSTALL_DIR" "$APPS_DIR" "$DESKTOP_DIR"; then
   printf '%b\n' "$T_ERR_SETUP (Fehlercode: MKDIR)"
   popup error "$T_ERR_SETUP\n\n(Fehlercode: MKDIR)"
@@ -1621,6 +2043,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 141' PIPE
 trap 'exit 143' TERM
+progress_open "$T_STARTING"
 write_sender   # first, so even the earliest failure can be reported
 echo "===== WowUp-Einrichtung $(date '+%Y-%m-%d %H:%M:%S') | Version $SETUP_VERSION ====="
 echo "System: $(grep -s '^PRETTY_NAME=' /etc/os-release | cut -d= -f2 | tr -d '"')" \
@@ -1635,12 +2058,10 @@ for tool in curl python3; do
 done
 rm -f "$DESKTOP_DIR/WowUp-Einrichtung-Problem.txt"   # report file name of older versions
 rm -rf "$STATE_DIR"/tmp.* "$STATE_DIR"/icon.* "$STATE_DIR"/protokoll.tmp 2>/dev/null   # leftovers of an interrupted run
-FREE_KB="$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2 {print $4}')"
-if [ -n "$FREE_KB" ] && [ "$FREE_KB" -lt "$MIN_FREE_KB" ] 2>/dev/null; then
-  fail "$T_ERR_SPACE" SPACE
-fi
 write_helper || fail "$T_ERR_SETUP" HELPER
 WORK="$(mktemp -d "$STATE_DIR/tmp.XXXXXX")" || { WORK=""; fail "$T_ERR_SETUP" TMP; }
+# Room for the downloads; if it is short, the player may uninstall a game or two
+free_up_space "$HOME" "$MIN_FREE_KB" "$T_SPACE_FOR_SETUP" || fail "$T_ERR_SPACE" SPACE
 
 # --- 1. Find World of Warcraft ------------------------------------------------
 say "$T_STEP1"
@@ -1740,8 +2161,10 @@ if [ -n "$WARN_TEXT" ]; then
   printf '%b\n' "${WARN_TEXT#'\n\n'}"
   MESSAGE="$T_DONE$WARN_TEXT${MESSAGE#"$T_DONE"}"
 fi
+progress_value 6
+progress_close
 popup_guide "$MESSAGE" wowup
-say "$T_CLOSE_WINDOW"
+[ "$GUI" = 1 ] || say "$T_CLOSE_WINDOW"
 exit 0
 # The launcher runs this script only if the next line arrived exactly like this (complete
 # download, no Windows line endings). Keep it the last line.

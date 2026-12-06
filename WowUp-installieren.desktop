@@ -1,6 +1,7 @@
 [Desktop Entry]
-# Downloads the newest install-wowup.sh and runs it in a terminal window, so fixing the
-# script online is enough: the same launcher picks up the fix when it is run again.
+# Downloads the newest install-wowup.sh and runs it; the setup shows its steps in a progress
+# window (WOWUP_GUI=1), or in a terminal window where kdialog is missing. Fixing the script
+# online is enough: the same launcher picks up the fix when it is run again.
 # It only runs the script if its last line is exactly "# WOWUP-SETUP-END", so a cut-off
 # download, an error page or a copy with Windows line endings never runs.
 # The URL is the newest release's install-wowup.sh. It must not contain %, ", `, $, \ or '
@@ -10,4 +11,4 @@ Name=WowUp installieren
 Comment=Installiert WowUp und verbindet es mit World of Warcraft
 Icon=system-software-install
 Terminal=false
-Exec=konsole --hold -e bash -c "rm -f /tmp/wowup-setup.sh; if curl -fsSL --retry 3 --connect-timeout 20 --max-time 120 -o /tmp/wowup-setup.sh 'https://github.com/Atomtomate/deck/releases/latest/download/install-wowup.sh' && grep -qx '# WOWUP-SETUP-END' /tmp/wowup-setup.sh; then bash /tmp/wowup-setup.sh; else echo 'Die Einrichtung konnte nicht geladen werden. Bitte prüfe die Internetverbindung und versuche es noch einmal.'; fi"
+Exec=bash -c "rm -f /tmp/wowup-setup.sh; if curl -fsSL --retry 3 --connect-timeout 20 --max-time 120 -o /tmp/wowup-setup.sh 'https://github.com/Atomtomate/deck/releases/latest/download/install-wowup.sh' && grep -qx '# WOWUP-SETUP-END' /tmp/wowup-setup.sh; then WOWUP_GUI=1 bash /tmp/wowup-setup.sh; else kdialog --title WowUp-Einrichtung --error 'Die Einrichtung konnte nicht geladen werden. Bitte prüfe die Internetverbindung und versuche es noch einmal.' || konsole --hold -e echo 'Die Einrichtung konnte nicht geladen werden. Bitte prüfe die Internetverbindung und versuche es noch einmal.'; fi"
