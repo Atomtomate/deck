@@ -210,8 +210,13 @@ if [ -n "$CHECK_BASE" ]; then
 else
   check() { curl -sS --max-time 20 --resolve "$SITE:443:127.0.0.1" "$@"; }; BASE_URL="https://$SITE"
 fi
-health=$(check "$BASE_URL/deck-report/health" 2>&1) || true
-[ "$health" = ok ] || die "$BASE_URL/deck-report/health answered: $health"
+# Right after a reload nginx's old workers still answer for a moment (without the route)
+for _ in $(seq 15); do
+  health=$(check "$BASE_URL/deck-report/health" 2>&1) || true
+  [ "$health" = ok ] && break
+  sleep 1
+done
+[ "$health" = ok ] || die "$BASE_URL/deck-report/health answered: ${health:0:300}"
 code=$(check -o /dev/null -w '%{http_code}' -X POST --data-binary x "$BASE_URL/deck-report" 2>/dev/null) || true
 [ "$code" = 401 ] || die "a report without the token should get 401, got: $code"
 if [ -z "$CHECK_BASE" ]; then
