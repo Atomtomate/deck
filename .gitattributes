@@ -1,0 +1,4 @@
+# The launcher refuses a script with Windows line endings, and bash cannot run one: keep LF
+# everywhere, also in a checkout on Windows.
+* text=auto eol=lf
+*.png binary
