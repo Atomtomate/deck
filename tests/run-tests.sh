@@ -531,8 +531,8 @@ run_space() {  # run_space <logfile> <free KB at home> <free KB on the SD card> 
   rm -f "$ROOT"/kdialog.log "$ROOT"/dbus.log "$ROOT"/steam.log "$ROOT"/calls.log "$ROOT"/xdg-open.log
   env -i HOME="$FAKE_HOME" PATH="$STUBS2:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 DISPLAY=:99 TZ=UTC \
     STUB_LOG="$ROOT" FAKE_DF_DIR="$FAKE_DF" FAKE_SD="$SD" FAKE_LIBS="$STEAM:$SD" \
-    WOWUP_SEARCH_ROOTS="$FAKE_HOME:$SD" WOWUP_NO_START=1 WOWUP_NO_POPUPS=0 WOWUP_UNINSTALL_WAIT=4 \
-    WOWUP_STEAM_PROC=fakesteam WOWUP_STEAM_CLOSE_WAIT=3 \
+    WOWUP_SEARCH_ROOTS="$FAKE_HOME:$SD" WOWUP_NO_START=1 WOWUP_NO_POPUPS=0 WOWUP_UNINSTALL_WAIT=2 \
+    WOWUP_STEAM_PROC=fakesteam WOWUP_STEAM_CLOSE_WAIT=1 \
     "$@" bash "$SCRIPT" >"$log" 2>&1
 }
 before() {  # before <first pattern> <second pattern>: both in calls.log, the first one earlier
@@ -723,10 +723,10 @@ rm -rf "$STEAM/steamapps"/appmanifest_*.acf "$STEAM/steamapps/common" "$STEAM/us
 run_setup "$SCRIPT" "$ROOT/run4u.log"
 
 echo "== Test 5: a second setup while one is running"
-( exec 9>"$STATE/lock"; flock 9; sleep 8 ) &
-sleep 1
+( exec 9>"$STATE/lock"; flock 9; exec sleep 60 ) & holder=$!
+sleep 0.3
 run_setup "$SCRIPT" "$ROOT/run5.log"; rc=$?
-wait
+kill "$holder"; wait "$holder" 2>/dev/null
 check "second setup stops politely (exit $rc)" test "$rc" -eq 0
 check "it says the setup is already running" grep -q "läuft schon in einem anderen Fenster" "$ROOT/run5.log"
 check "settings untouched by the second setup" prefs_check 'len(inst) == 4'
@@ -884,8 +884,9 @@ check "send.log notes the failed attempt" grep -q "nicht gesendet" "$STATE/send.
 rm -rf "$INBOX"; receiver
 mv "$FAKE_HOME/Applications/WowUp.AppImage" "$ROOT/WowUp.AppImage.real"
 printf '#!/bin/sh\nexit 0\n' >"$FAKE_HOME/Applications/WowUp.AppImage"; chmod +x "$FAKE_HOME/Applications/WowUp.AppImage"
+arrived() { local _; for _ in $(seq 50); do ls "$INBOX/$device/" 2>/dev/null | grep -q "$1" && [ -z "$(ls -A "$STATE/outbox")" ] && return 0; sleep 0.1; done; }  # the launcher sends in the background
 env -i HOME="$FAKE_HOME" PATH="/usr/bin:/bin" "$FAKE_HOME/Applications/wowup-start.sh"
-sleep 3
+arrived '_status_warn.txt$'
 check "next WowUp start sends the waiting report" bash -c "ls '$INBOX/$device/' | grep -q '_setup_ok.txt$' && [ -z \"\$(ls -A '$STATE/outbox')\" ]"
 check "and a status report on the German voices (not there yet)" bash -c "grep -q 'noch nicht vollständig' '$INBOX/$device/'*_status_warn.txt"
 # The Manager has installed everything: its record and the files
@@ -899,12 +900,12 @@ for p in sys.argv[2].split():
 json.dump({"version": 1, "manualGames": [], "hiddenGames": [], "installs": {"57e2b0e534c7": installs}}, open(sys.argv[1], "w"))
 PY
 env -i HOME="$FAKE_HOME" PATH="/usr/bin:/bin" "$FAKE_HOME/Applications/wowup-start.sh"
-sleep 3
+arrived '_status_ok.txt$'
 check "once everything is there: one last status report saying so" bash -c "grep -q 'Ergebnis: alles da' '$INBOX/$device/'*_status_ok.txt"
 check "and no more status reports after that" test ! -e "$STATE/spoken-pending"
 printf '#!/bin/sh\nexit 1\n' >"$FAKE_HOME/Applications/WowUp.AppImage"
 env -i HOME="$FAKE_HOME" PATH="/usr/bin:/bin" "$FAKE_HOME/Applications/wowup-start.sh"
-sleep 3
+arrived '_start_error.txt$'
 check "a failed WowUp start reports home" bash -c "ls '$INBOX/$device/' | grep -q '_start_error.txt$'"
 check "with the start log" bash -c "grep -q 'start failed with exit code 1' '$INBOX/$device/'*_start_error.txt"
 mv -f "$ROOT/WowUp.AppImage.real" "$FAKE_HOME/Applications/WowUp.AppImage"

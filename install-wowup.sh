@@ -60,7 +60,7 @@
 # What the server receives:
 #   POST <REPORT_URL>
 #   Content-Type: text/plain; charset=utf-8   body: the report text
-#   X-WowUp-Report: <YYYYmmdd-HHMMSS>_<setup|start|status>_<ok|warn|error>.txt
+#   X-WowUp-Report: <YYYYmmdd-HHMMSS>_<setup|start|status|update>_<ok|warn|error>.txt
 #   X-WowUp-Device: a random ID made once per device (no personal data), to tell devices apart
 #   Authorization: Bearer <REPORT_TOKEN>      only if REPORT_TOKEN is set
 # Any 2xx answer counts as delivered. server/receiver.py is the server side (see server/README.md).
@@ -72,8 +72,9 @@
 #   WOWUP_REPORT_URL    send reports here instead of REPORT_URL
 #   WOWUP_AUTO_UPDATE=1 the self-update's mode: no windows, no start, never closes a running app
 #   WOWUP_SETUP_URL     where the self-update looks for new releases (instead of SETUP_URL)
-#   WOWUP_GITHUB_API, WOWUP_WOWI_API, WOWUP_ADDON_MIRROR (empty: no copies), WOWUP_RETRY_SLEEP
+#   WOWUP_GITHUB_API, WOWUP_WOWI_API, WOWUP_ADDON_MIRROR (empty: no copies)
 #                       where the addons come from (see ADDONS_JSON)
+#   WOWUP_RETRY_SLEEP   seconds before a failed download is tried again
 #   WOWUP_STEAM_ROOT, WOWUP_UNINSTALL_WAIT, WOWUP_STEAM_CLOSE_WAIT, WOWUP_STEAM_PROC
 #   WOWUP_OS_RELEASE, WOWUP_FLATPAK_SYSTEM_DIR   whether a browser opens (see BROWSER_APPS)
 #                       freeing space (see the settings below)
@@ -555,7 +556,7 @@ steam_uninstall() {
     else
       (xdg-open "steam://uninstall/$1" >/dev/null 2>&1 </dev/null 9>&- &)
     fi
-    while [ -e "$3" ] && [ "$waited" -lt "$UNINSTALL_WAIT" ]; do sleep 2; waited=$((waited + 2)); done
+    while [ -e "$3" ] && [ "$waited" -lt "$UNINSTALL_WAIT" ]; do sleep 1; waited=$((waited + 1)); done
     if [ ! -e "$3" ]; then
       sleep 2   # Steam may still be deleting the last files
       info "$(printf "$T_SPACE_GONE" "$2" "$1")"
@@ -661,7 +662,7 @@ retry() {
     "$@" && return 0
     rc=$?
     echo "    (Versuch $n fehlgeschlagen, Fehlercode $rc)"
-    [ "$n" -lt 3 ] && { info "$T_RETRY"; sleep 5; }
+    [ "$n" -lt 3 ] && { info "$T_RETRY"; sleep "${WOWUP_RETRY_SLEEP:-5}"; }
   done
   return 1
 }
@@ -2177,7 +2178,7 @@ fi
 touch "$STATE/update-checked"
 if ! cmp -s "$NEW" "$INSTALLED"; then
   sha="$(sha256sum "$NEW" | cut -d' ' -f1)" fsha="" failed=0
-  read -r fsha failed <"$STATE/update-failed" 2>/dev/null
+  [ -f "$STATE/update-failed" ] && read -r fsha failed <"$STATE/update-failed"
   case "$failed" in ''|*[!0-9]*) failed=0 ;; esac
   [ "$fsha" = "$sha" ] || failed=0
   if [ "$failed" -lt 3 ]; then
