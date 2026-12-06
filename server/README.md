@@ -1,42 +1,46 @@
 # Report receiver
 
 `receiver.py` takes the reports that `install-wowup.sh` and its start helpers send home, and
-shows them in a browser. Standard-library Python, one file. It runs on the Forever Friends hub's
-server as one more container beside the hub, behind the hub's Caddy:
+shows them in a browser. One file, Python 3.7+ standard library only. It runs on the Forever
+Friends hub's server as a small systemd service, behind the nginx that already serves the hub:
 
 ```
-Steam Deck --https POST--> <hub site>/deck-report --Caddy--> deck-reports:8080 --> /var/lib/deck-reports/<device>/<report>.txt
-you        --browser-----> <hub site>/deck-report/   (password: DECK_READ_PASSWORD in the hub's .env)
+Steam Deck --https POST--> <hub site>/deck-report --nginx--> 127.0.0.1:8090 (deck-reports.service)
+                                                              --> /var/lib/deck-reports/<device>/<report>.txt
+you        --browser-----> <hub site>/deck-report/   (any user name; password in /etc/deck-reports.env)
 ```
 
-The hub itself is not touched: no code change, no restart, no update needed.
+The hub, its container and its `.env` are not touched, so it does not matter which hub version
+runs there.
 
-## Set it up
+## Set it up, or update it
 
-On the server, as root, with this folder copied there:
+On the server, as a user who may use sudo:
 
 ```bash
-sudo bash deploy.sh --token <REPORT_TOKEN from install-wowup.sh>
+rm -rf /tmp/deck && git clone https://github.com/Atomtomate/wow-forever-deck-setup /tmp/deck && sudo bash /tmp/deck/server/deploy.sh
 ```
 
-It finds the hub's checkout from the running hub container, adds the `deck-reports` service in
-`docker-compose.override.yml` (compose reads that file by itself, so the hub's
-`scripts/update.sh` keeps it running), puts the token and a generated reading password into
-`.env`, adds one `handle /deck-report*` block to the Caddyfile, starts the receiver, checks the
-new Caddyfile before reloading Caddy (and puts the old one back if Caddy refuses it), and
-finally checks the route from outside. Running it again changes nothing that is in place;
-with a new `receiver.py` it refreshes the copy and restarts only the receiver.
+It takes the token from the checkout's `install-wowup.sh`, copies the receiver to
+`/opt/deck-reports`, writes `/etc/deck-reports.env` (the token and a reading password made once;
+root only) and `deck-reports.service` (a throwaway system user, read-only system, reports in
+`/var/lib/deck-reports`), starts it, then adds one `location ^~ /deck-report` block to the hub's
+nginx site file (`/etc/nginx/conf.d/wow-forever-hub.conf`, between `# deck-reports: begin/end`
+lines). nginx is reloaded only after `nginx -t` accepts the change; otherwise the old file is put
+back. Finally it checks the route from outside and that the hub still answers. Running it again
+changes nothing that is in place; with a new `receiver.py` it restarts only the receiver.
 
-The hub's `install.sh` rewrites only the site address line of the Caddyfile, so the block
-survives a re-run of it. `git pull` in the hub's checkout already refuses to overwrite a
-Caddyfile with local changes (the site address is one), so that is no new risk.
+`sudo bash server/deploy.sh --remove` takes it all out again; the reports stay.
 
 ## Read the reports
 
-`https://<hub site>/deck-report/`: any user name, the password is `DECK_READ_PASSWORD` in the
-hub's `.env`. Newest first; each report opens as text. On the server they are plain files in
-`/var/lib/deck-reports`. Optional push notices: set `DECK_NOTIFY_URL=https://ntfy.sh/<topic>`
-in `.env` and run `deploy.sh` again; each new report's name is then posted there.
+`https://<hub site>/deck-report/`: any user name; the password is `READ_PASSWORD` in
+`/etc/deck-reports.env` (`sudo grep READ_PASSWORD /etc/deck-reports.env`). Newest first; each
+report opens as text. On the server: `sudo ls /var/lib/private/deck-reports` (systemd keeps a
+throwaway user's files there), log: `journalctl -u deck-reports`.
+
+Optional push notices: set `NOTIFY_URL=https://ntfy.sh/<topic>` in `/etc/deck-reports.env` and
+`sudo systemctl restart deck-reports`; each new report's name is then posted there.
 
 ## What it accepts
 
@@ -48,14 +52,7 @@ report first and a report refused for good would hold up all later ones.
 
 ## Tests
 
-`tests/test-receiver.sh` (receiver alone, part of `tests/run-tests.sh`) and
-`tests/test-deploy.sh` (deploy.sh against a stand-in hub in Docker, run on its own).
-
-## Undo
-
-Delete the `handle /deck-report*` block from the Caddyfile (`Caddyfile.before-deck-reports` is
-the file from before; write it back in place, e.g. `cat Caddyfile.before-deck-reports > Caddyfile`,
-since Caddy's container follows the file itself) and reload Caddy
-(`docker compose --profile standalone exec caddy caddy reload --config /etc/caddy/Caddyfile`),
-then `docker compose rm -sf deck-reports` and `rm docker-compose.override.yml`. The reports stay
-in `/var/lib/deck-reports`.
+- `tests/test-receiver.sh`: the receiver alone (part of `tests/run-tests.sh`).
+- `tests/test-deploy.sh`: `deploy.sh` without root against a copy of the server's nginx site
+  file, checked by the real `nginx -t` in Docker, with a stand-in `systemctl`; also runs the
+  receiver's tests under Python 3.8 (the server's version).

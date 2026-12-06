@@ -1,189 +1,233 @@
 #!/usr/bin/env bash
-# Sets up the receiver for the Steam Deck setup's reports beside the Forever Friends hub, on
-# the hub's server (the one installed with the hub's install.sh: Docker, Caddy in compose).
-# Run it as root on that server, from the folder that holds it and receiver.py:
+# Sets up the receiver for the Steam Deck setup's reports on the Forever Friends hub's server:
+# a small systemd service on 127.0.0.1 and one nginx location that sends
+# https://<hub site>/deck-report to it. The hub, its container and its .env are not touched.
 #
-#   sudo bash deploy.sh --token <REPORT_TOKEN from install-wowup.sh> [--hub <hub checkout>]
+# On the server, in a checkout of this repository:
+#   sudo bash server/deploy.sh             set up, or update after a git pull (safe to run again)
+#   sudo bash server/deploy.sh --remove    take it all out again (the reports stay)
+# Options: --token <token> (default: REPORT_TOKEN in ../install-wowup.sh)
+#          --conf <nginx site file> (default: /etc/nginx/conf.d/wow-forever-hub.conf)
 #
-# What it changes, all in the hub's checkout (found from the running hub container):
-#   deck-reports/receiver.py      a copy of the receiver.py next to this script
-#   docker-compose.override.yml   adds the deck-reports service. Compose reads this file by
-#                                 itself, so the hub's scripts/update.sh keeps it running
-#   .env                          DECK_REPORT_TOKEN (the token above) and DECK_READ_PASSWORD
-#                                 (made once; the password for reading reports in a browser)
-#   Caddyfile                     one handle block that sends /deck-report* to the receiver,
-#                                 written in place (Caddy's container follows the file itself)
-# and /var/lib/deck-reports, where the reports are kept. Then it starts the receiver, checks
-# the new Caddyfile, reloads Caddy and asks https://<site>/deck-report/health.
-# The hub itself is not restarted or changed. Safe to run again: it refreshes receiver.py and
-# leaves alone what is already in place.
-#
-# Undo: delete the handle block from the Caddyfile (Caddyfile.before-deck-reports is the
-# file from before), reload Caddy, then: docker compose rm -sf deck-reports and
-# rm docker-compose.override.yml. The reports stay in /var/lib/deck-reports.
+# What it writes:
+#   /opt/deck-reports/receiver.py              a copy of the receiver.py next to this script
+#   /etc/deck-reports.env                      REPORT_TOKEN, READ_PASSWORD (made once), BIND, BASE;
+#                                              root only
+#   /etc/systemd/system/deck-reports.service   runs the receiver as a throwaway system user;
+#                                              reports go to /var/lib/deck-reports
+#   the nginx site file                        one "location ^~ /deck-report" block between
+#                                              "# deck-reports: begin/end" lines, after a backup
+#                                              in /var/backups/deck-reports
+# nginx is reloaded only after "nginx -t" accepts the new file; if it does not, the old file is
+# put back. At the end it checks https://<site>/deck-report/health, that a report without the
+# token is refused and that the hub still answers.
 set -euo pipefail
 
 log() { printf '==> %s\n' "$*"; }
-die() { printf '==> FEHLER / ERROR: %s\n' "$*" >&2; exit 1; }
+die() { printf '==> ERROR: %s\n' "$*" >&2; exit 1; }
 
-TOKEN="" HUB=""
+HERE=$(cd "$(dirname "$0")" && pwd)
+TOKEN="" REMOVE=0
+CONF=${DECK_NGINX_CONF:-/etc/nginx/conf.d/wow-forever-hub.conf}
 while [ $# -gt 0 ]; do
   case "$1" in
-    --token) [ $# -ge 2 ] || die "--token needs a value"; TOKEN=$2; shift 2 ;;
-    --hub)   [ $# -ge 2 ] || die "--hub needs a value"; HUB=$2; shift 2 ;;
-    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+    --token)  [ $# -ge 2 ] || die "--token needs a value"; TOKEN=$2; shift 2 ;;
+    --conf)   [ $# -ge 2 ] || die "--conf needs a value"; CONF=$2; shift 2 ;;
+    --remove) REMOVE=1; shift ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
 done
 
-HERE=$(cd "$(dirname "$0")" && pwd)
+# Overridable only for tests/test-deploy.sh
+APP_DIR=${DECK_APP_DIR:-/opt/deck-reports}
+ENV_FILE=${DECK_ENV_FILE:-/etc/deck-reports.env}
+UNIT=${DECK_UNIT_DIR:-/etc/systemd/system}/deck-reports.service
+BACKUPS=${DECK_BACKUP_DIR:-/var/backups/deck-reports}
 STORE=${DECK_STORE:-/var/lib/deck-reports}
-# DEPLOY_TEST=1 (tests only): run without root against a test checkout, store owned by anyone
-CHECK_PORT=${DEPLOY_CHECK_PORT:-443}
-[ "$(id -u)" -eq 0 ] || [ -n "${DEPLOY_TEST:-}" ] || die "run as root: sudo bash deploy.sh --token ..."
-[ -f "$HERE/receiver.py" ] || die "receiver.py not found next to deploy.sh"
-[[ $TOKEN =~ ^[A-Za-z0-9._~-]{16,200}$ ]] ||
-  die "--token: give REPORT_TOKEN from install-wowup.sh (16 or more letters, digits, . _ ~ -)"
-command -v docker >/dev/null || die "docker not found"
-command -v curl >/dev/null || die "curl not found"
+PORT=${DECK_PORT:-8090}
+CHECK_BASE=${DEPLOY_CHECK_BASE:-}       # tests: check the receiver directly instead of the site
 
-# ------------------------------------------------------------------ the hub's checkout
-if [ -z "$HUB" ]; then
-  cid=$(docker ps -q --filter label=com.docker.compose.service=hub | head -n 1)
-  [ -n "$cid" ] || die "no running hub container found; pass --hub <the hub's checkout>"
-  HUB=$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' "$cid")
-fi
-cd "$HUB" || die "cannot open $HUB"
-[ -f docker-compose.yml ] && grep -q '^  hub:' docker-compose.yml || die "$HUB is not the hub's checkout"
-[ -f Caddyfile ] || die "no Caddyfile in $HUB"
-[ -f .env ] || die "no .env in $HUB"
-log "Hub checkout: $HUB"
+[ "$(id -u)" -eq 0 ] || [ -n "${DEPLOY_TEST:-}" ] || die "run it with sudo: sudo bash server/deploy.sh"
+for c in nginx systemctl curl python3; do command -v "$c" >/dev/null || die "$c not found"; done
+[ -f "$CONF" ] || die "nginx site file not found: $CONF (give it with --conf)"
+SITE=$(awk '$1 == "server_name" { sub(/;$/, "", $2); print $2; exit }' "$CONF")
+[ -n "$SITE" ] || die "no server_name in $CONF"
+log "Site: https://$SITE (nginx file $CONF)"
 
-compose() { docker compose --profile standalone "$@"; }
-compose ps --status running --services 2>/dev/null | grep -qx caddy ||
-  die "the hub's Caddy container is not running (docker compose --profile standalone); this script only knows that setup"
-
-# The site's name: the first site block's address in the Caddyfile
-SITE=$(awk '!/^[[:space:]]*#/ && /^[^[:space:]{][^[:space:]]*[[:space:]]*\{[[:space:]]*$/ { print $1; exit }' Caddyfile)
-SITE=${SITE#https://}
-[ -n "$SITE" ] && [[ $SITE != http://* ]] || die "could not read an https site address from the Caddyfile"
-log "Site: https://$SITE"
-
-# ------------------------------------------------------------------ files
-RECREATE=0
-if ! cmp -s "$HERE/receiver.py" deck-reports/receiver.py 2>/dev/null; then
-  install -D -m 644 "$HERE/receiver.py" deck-reports/receiver.py
-  log "Receiver copied to deck-reports/receiver.py"; RECREATE=1
-fi
-
-if [ -f docker-compose.override.yml ] && ! grep -q '^  deck-reports:' docker-compose.override.yml; then
-  die "docker-compose.override.yml exists and is not this one; add the deck-reports service from server/README.md to it by hand"
-fi
-if [ ! -f docker-compose.override.yml ]; then
-  cat >docker-compose.override.yml <<'YAML'
-# Added by deck-setup/server/deploy.sh: the receiver for the Steam Deck setup's reports.
-# Compose reads this file next to docker-compose.yml by itself, so scripts/update.sh keeps it
-# running. Caddy sends /deck-report* here (the handle block in the Caddyfile).
-services:
-  deck-reports:
-    image: python:3.12-alpine
-    restart: unless-stopped
-    command: ["python", "-u", "/app/receiver.py", "8080", "/data"]
-    environment:
-      BIND: "0.0.0.0"
-      BASE: /deck-report
-      REPORT_TOKEN: ${DECK_REPORT_TOKEN:-}
-      READ_PASSWORD: ${DECK_READ_PASSWORD:-}
-      NOTIFY_URL: ${DECK_NOTIFY_URL:-}
-    volumes:
-      - ./deck-reports/receiver.py:/app/receiver.py:ro
-      - /var/lib/deck-reports:/data
-    user: "65534:65534"
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    logging:
-      driver: json-file
-      options: {max-size: "5m", max-file: "3"}
-YAML
-  [ "$STORE" = /var/lib/deck-reports ] || sed -i "s|/var/lib/deck-reports:/data|$STORE:/data|" docker-compose.override.yml
-  log "Wrote docker-compose.override.yml"; RECREATE=1
-fi
-
-set_env() {  # set_env <key> <value>: adds or replaces one line in .env
-  if grep -q "^$1=" .env; then
-    [ "$(sed -n "s/^$1=//p" .env | tail -n 1)" = "$2" ] && return 0
-    sed -i "s|^$1=.*|$1=$2|" .env
-  else
-    printf '%s=%s\n' "$1" "$2" >>.env
+# Writes the nginx site file, tests the whole config and reloads, or puts the old file back.
+nginx_apply() {  # nginx_apply <new content>
+  local backup
+  mkdir -p "$BACKUPS"
+  backup="$BACKUPS/$(basename "$CONF").$(date +%Y%m%d-%H%M%S)"
+  cp -p "$CONF" "$backup"
+  printf '%s\n' "$1" >"$CONF"
+  if ! nginx -t >"$BACKUPS/nginx-test.log" 2>&1; then
+    cat "$backup" >"$CONF"
+    tail -n 20 "$BACKUPS/nginx-test.log" >&2
+    die "nginx refused the new config; the old file is back and nginx was not reloaded"
   fi
-  log "Set $1 in .env"; RECREATE=1
+  systemctl reload nginx
+  # Keep the newest 5 backups
+  ls -1t "$BACKUPS/$(basename "$CONF")".* 2>/dev/null | tail -n +6 | while read -r old; do rm -f "$old"; done
+  log "nginx reloaded (backup of the old file: $backup)"
 }
-set_env DECK_REPORT_TOKEN "$TOKEN"
-grep -q '^DECK_READ_PASSWORD=.' .env || set_env DECK_READ_PASSWORD "$(head -c 18 /dev/urandom | base64 | tr -d '/+=')"
 
-if [ -n "${DEPLOY_TEST:-}" ]; then install -d -m 777 "$STORE"; else install -d -m 700 -o 65534 -g 65534 "$STORE"; fi
-
-# ------------------------------------------------------------------ the receiver
-if [ "$RECREATE" = 1 ]; then compose up -d --force-recreate deck-reports
-else compose up -d deck-reports; fi
-ok=0
-for _ in $(seq 20); do
-  if compose exec -T deck-reports python -c \
-      "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/deck-report/health', timeout=3)" 2>/dev/null; then
-    ok=1; break
+# ------------------------------------------------------------------ remove
+if [ "$REMOVE" = 1 ]; then
+  if grep -q '# deck-reports: begin' "$CONF"; then
+    nginx_apply "$(awk '/# deck-reports: begin/ { skip = 1 } !skip { print } /# deck-reports: end/ { skip = 0 }' "$CONF")"
   fi
+  systemctl disable --now deck-reports >/dev/null 2>&1 || true
+  rm -f "$UNIT" "$ENV_FILE"
+  rm -rf "$APP_DIR"
+  systemctl daemon-reload
+  log "Removed. The reports stay in $STORE (with the throwaway user: /var/lib/private/deck-reports)."
+  exit 0
+fi
+
+# ------------------------------------------------------------------ token
+if [ -z "$TOKEN" ] && [ -f "$HERE/../install-wowup.sh" ]; then
+  TOKEN=$(sed -n 's/^REPORT_TOKEN="\([A-Za-z0-9_-]*\)".*/\1/p' "$HERE/../install-wowup.sh" | head -n 1)
+fi
+[[ $TOKEN =~ ^[A-Za-z0-9._~-]{16,200}$ ]] ||
+  die "no usable token: give --token, or run this from a checkout whose install-wowup.sh sets REPORT_TOKEN"
+
+# ------------------------------------------------------------------ receiver, settings, service
+RESTART=0
+[ -f "$HERE/receiver.py" ] || die "receiver.py not found next to deploy.sh"
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 7))' || die "the receiver needs Python 3.7 or newer"
+if ! cmp -s "$HERE/receiver.py" "$APP_DIR/receiver.py" 2>/dev/null; then
+  install -D -m 644 "$HERE/receiver.py" "$APP_DIR/receiver.py"
+  log "Receiver copied to $APP_DIR/receiver.py"; RESTART=1
+fi
+
+if [ ! -f "$ENV_FILE" ]; then
+  ( umask 077; cat >"$ENV_FILE" <<EOF
+# Settings of deck-reports.service (server/deploy.sh in wow-forever-deck-setup)
+REPORT_TOKEN=$TOKEN
+READ_PASSWORD=$(head -c 18 /dev/urandom | base64 | tr -d '/+=')
+BIND=127.0.0.1
+BASE=/deck-report
+# Optional: a push notice for each new report, e.g. an ntfy.sh topic
+# NOTIFY_URL=https://ntfy.sh/<your topic>
+EOF
+  )
+  log "Wrote $ENV_FILE (token and a new reading password)"; RESTART=1
+else
+  if ! grep -qx "REPORT_TOKEN=$TOKEN" "$ENV_FILE"; then
+    sed -i "s|^REPORT_TOKEN=.*|REPORT_TOKEN=$TOKEN|" "$ENV_FILE"
+    grep -qx "REPORT_TOKEN=$TOKEN" "$ENV_FILE" || printf 'REPORT_TOKEN=%s\n' "$TOKEN" >>"$ENV_FILE"
+    log "Updated the token in $ENV_FILE"; RESTART=1
+  fi
+  if ! grep -q '^READ_PASSWORD=.' "$ENV_FILE"; then
+    printf 'READ_PASSWORD=%s\n' "$(head -c 18 /dev/urandom | base64 | tr -d '/+=')" >>"$ENV_FILE"
+    log "Added a reading password to $ENV_FILE"; RESTART=1
+  fi
+fi
+chmod 600 "$ENV_FILE"
+
+unit=$(cat <<EOF
+# Written by server/deploy.sh in wow-forever-deck-setup; run it again rather than editing this.
+[Unit]
+Description=Receiver for the Steam Deck setup's reports (wow-forever-deck-setup)
+After=network.target
+
+[Service]
+EnvironmentFile=$ENV_FILE
+ExecStart=$(command -v python3) -u $APP_DIR/receiver.py $PORT $STORE
+DynamicUser=yes
+StateDirectory=deck-reports
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
+EOF
+)
+if [ "$(cat "$UNIT" 2>/dev/null)" != "$unit" ]; then
+  printf '%s\n' "$unit" >"$UNIT"
+  systemctl daemon-reload
+  log "Wrote $UNIT"; RESTART=1
+fi
+
+if ! systemctl is-active -q deck-reports && command -v ss >/dev/null &&
+   [ -n "$(ss -ltnH "sport = :$PORT" 2>/dev/null)" ]; then
+  die "port $PORT on this server is taken by something else; give another with DECK_PORT=<port>"
+fi
+systemctl enable -q deck-reports
+if [ "$RESTART" = 1 ]; then systemctl restart deck-reports; else systemctl start deck-reports; fi
+ok=0
+for _ in $(seq 15); do
+  [ "$(curl -s --max-time 3 "http://127.0.0.1:$PORT/deck-report/health" 2>/dev/null)" = ok ] && { ok=1; break; }
   sleep 1
 done
-[ "$ok" = 1 ] || { compose logs --tail 30 deck-reports; die "the receiver does not answer inside its container"; }
-log "Receiver is up"
+if [ "$ok" != 1 ]; then
+  journalctl -u deck-reports -n 30 --no-pager 2>/dev/null || true
+  die "the receiver does not answer on 127.0.0.1:$PORT (log above)"
+fi
+log "Receiver is up on 127.0.0.1:$PORT"
 
-# ------------------------------------------------------------------ Caddy
-if grep -q 'reverse_proxy deck-reports:8080' Caddyfile; then
-  log "Caddyfile already sends /deck-report to the receiver"
+# ------------------------------------------------------------------ nginx
+if grep -q '# deck-reports: begin' "$CONF"; then
+  log "nginx already sends /deck-report to the receiver"
 else
-  cp -p Caddyfile Caddyfile.before-deck-reports
-  BLOCK=$(printf '\t%s\n' \
-    '# Steam Deck setup reports: deck-reports in docker-compose.override.yml (deploy.sh)' \
-    'handle /deck-report* {' \
-    '	request_body {' \
-    '		max_size 6MB' \
-    '	}' \
-    '	reverse_proxy deck-reports:8080' \
-    '}')
-  new=$(BLOCK="$BLOCK" awk '
-    { print }
-    !done && !/^[[:space:]]*#/ && /^[^[:space:]{][^[:space:]]*[[:space:]]*\{[[:space:]]*$/ { print ENVIRON["BLOCK"]; done = 1 }
-  ' Caddyfile)
-  # In place, not a new file: Caddy's container has this file mounted and would keep the old one
-  printf '%s\n' "$new" >Caddyfile
-  if ! compose exec -T caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/tmp/deck-caddy-validate.log 2>&1; then
-    cat Caddyfile.before-deck-reports >Caddyfile
-    tail -n 20 /tmp/deck-caddy-validate.log >&2
-    die "Caddy refused the new Caddyfile; the old one is back and nothing was reloaded"
-  fi
-  compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
-  log "Caddy reloaded with the /deck-report route"
+  grep -qE '^[[:space:]]*location[[:space:]]+/[[:space:]]*\{' "$CONF" ||
+    die "no 'location / {' block in $CONF to put the route in front of"
+  BLOCK=$(cat <<EOF
+    # deck-reports: begin (Steam Deck setup reports; server/deploy.sh in wow-forever-deck-setup)
+    location ^~ /deck-report {
+        proxy_pass http://127.0.0.1:$PORT;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        client_max_body_size 6m;
+    }
+    # deck-reports: end
+EOF
+)
+  nginx_apply "$(BLOCK="$BLOCK" awk '
+    !done && /^[[:space:]]*location[[:space:]]+\/[[:space:]]*\{/ { print ENVIRON["BLOCK"]; done = 1 }
+    { print }' "$CONF")"
 fi
 
 # ------------------------------------------------------------------ check from the outside
-curl_site() { curl -sS --max-time 20 --resolve "$SITE:$CHECK_PORT:127.0.0.1" ${DEPLOY_INSECURE:+-k} "$@"; }
-ORIGIN="https://$SITE:$CHECK_PORT"
-health=$(curl_site "$ORIGIN/deck-report/health" 2>&1) || true
-[ "$health" = ok ] || die "https://$SITE/deck-report/health answered: $health"
-code=$(curl_site -o /dev/null -w '%{http_code}' -X POST --data-binary x "$ORIGIN/deck-report" 2>/dev/null) || true
+if [ -n "$CHECK_BASE" ]; then
+  check() { curl -sS --max-time 20 "$@"; }; BASE_URL=$CHECK_BASE
+else
+  check() { curl -sS --max-time 20 --resolve "$SITE:443:127.0.0.1" "$@"; }; BASE_URL="https://$SITE"
+fi
+health=$(check "$BASE_URL/deck-report/health" 2>&1) || true
+[ "$health" = ok ] || die "$BASE_URL/deck-report/health answered: $health"
+code=$(check -o /dev/null -w '%{http_code}' -X POST --data-binary x "$BASE_URL/deck-report" 2>/dev/null) || true
 [ "$code" = 401 ] || die "a report without the token should get 401, got: $code"
-code=$(curl_site -o /dev/null -w '%{http_code}' "$ORIGIN/" 2>/dev/null) || true
-case "$code" in 2??|3??) ;; *) die "the hub itself answers $code now; check: docker compose logs caddy hub" ;; esac
-log "Checked: health ok, reports without the token refused, the hub still answers ($code)"
+if [ -z "$CHECK_BASE" ]; then
+  code=$(check -o /dev/null -w '%{http_code}' "$BASE_URL/" 2>/dev/null) || true
+  case "$code" in 2??|3??) ;; *) die "the hub itself answers $code now; check: sudo nginx -t; sudo systemctl status nginx" ;; esac
+  log "Checked: health ok, a report without the token is refused, the hub still answers ($code)"
+else
+  log "Checked: health ok, a report without the token is refused"
+fi
 
 cat <<EOF
 
-Fertig / Done.
-  In install-wowup.sh:   REPORT_URL="https://$SITE/deck-report"
-                         REPORT_TOKEN="$TOKEN"
-  Read the reports:      https://$SITE/deck-report/   (any user name; the password is
-                         DECK_READ_PASSWORD in $HUB/.env)
-  Receiver log:          cd $HUB && docker compose logs deck-reports
-  Push notices (optional): put DECK_NOTIFY_URL=https://ntfy.sh/<your topic> into .env, run this again
+Done.
+  Reports arrive at:  https://$SITE/deck-report   (install-wowup.sh sends them there)
+  Read them at:       https://$SITE/deck-report/   any user name; the password:
+                        sudo grep READ_PASSWORD $ENV_FILE
+  On the server:      sudo ls /var/lib/private/deck-reports     log: journalctl -u deck-reports
+  Push notices:       set NOTIFY_URL in $ENV_FILE, then: sudo systemctl restart deck-reports
 EOF

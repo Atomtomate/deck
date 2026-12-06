@@ -1,109 +1,178 @@
 #!/usr/bin/env bash
-# Tests server/deploy.sh against a stand-in for the hub's server: a compose project shaped like
-# the hub's (a "hub" service, Caddy under the "standalone" profile with the Caddyfile mounted),
-# with Caddy's own test certificate on 127.0.0.1:8443. Needs Docker with compose; pulls
-# caddy:2-alpine and python:3.12-alpine. Leaves nothing running. Run: bash tests/test-deploy.sh
+# Tests server/deploy.sh without root, against a stand-in for the hub's server:
+#   - the nginx site file is a copy of the real one (certbot TLS, location / to the hub),
+#     and every "nginx -t" is the real nginx (nginx:alpine in Docker) reading it
+#   - systemctl is a stand-in that runs the unit's ExecStart with its EnvironmentFile
+#   - the receiver's own tests run once more under Python 3.8, the server's version
+# Needs Docker, curl, openssl. Run: bash tests/test-deploy.sh
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
-DEPLOY="$HERE/../server/deploy.sh"
-HUB="$HOME/deck-deploy-test-hub"
-TOKEN=test-token-0123456789abcdef
+SRC="$(cd "$HERE/.." && pwd)"
+DEPLOY="$SRC/server/deploy.sh"
+T="$HOME/deck-deploy-test"
 PASS=0 FAILED=0
-
 check() {  # check <description> <command...>
   local desc="$1"; shift
   if "$@" >/dev/null 2>&1; then echo "PASS  $desc"; PASS=$((PASS + 1))
   else echo "FAIL  $desc"; FAILED=$((FAILED + 1)); fi
 }
-dc() { (cd "$HUB" && docker compose --profile standalone "$@"); }
-cleanup() {
-  [ -d "$HUB" ] || return 0
-  dc down -v --remove-orphans >/dev/null 2>&1
-  # The receiver writes as nobody: clear its files from inside a container
-  [ -d "$HUB/store" ] && docker run --rm -v "$HUB/store:/s" python:3.12-alpine sh -c 'rm -rf /s/*' >/dev/null 2>&1
-  rm -rf "$HUB"
-}
-deploy() {  # deploy <log> [args...]
-  local log="$1"; shift
-  DEPLOY_TEST=1 DEPLOY_INSECURE=1 DEPLOY_CHECK_PORT=8443 DECK_STORE="$HUB/store" \
-    bash "$DEPLOY" --hub "$HUB" "$@" >"$log" 2>&1
-}
-site() { curl -sk --max-time 10 --resolve deck.test:8443:127.0.0.1 "$@"; }
-trap cleanup EXIT
+stop_receiver() { [ -f "$T/receiver.pid" ] && kill "$(cat "$T/receiver.pid")" 2>/dev/null; rm -f "$T/receiver.pid"; }
+trap stop_receiver EXIT
+stop_receiver; rm -rf "$T"; mkdir -p "$T"/{bin,nginx/conf.d,le/live/78.46.228.140.sslip.io,systemd}
 
-cleanup
-mkdir -p "$HUB" && cd "$HUB" || exit 1
-cat >docker-compose.yml <<'YAML'
-services:
-  hub:
-    image: python:3.12-alpine
-    command: ["python", "-m", "http.server", "3000"]
-  caddy:
-    profiles: ["standalone"]
-    image: caddy:2-alpine
-    ports:
-      - "127.0.0.1:8443:443"
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy-data:/data
-volumes:
-  caddy-data:
-YAML
-printf 'deck.test {\n\ttls internal\n\tencode zstd gzip\n\treverse_proxy hub:3000\n}\n' >Caddyfile
-printf 'PUBLIC_URL=https://deck.test\nSOMETHING=else\n' >.env
-dc up -d >"$HUB.up.log" 2>&1 || { cat "$HUB.up.log"; exit 1; }
-for _ in $(seq 30); do [ "$(site -o /dev/null -w '%{http_code}' https://deck.test:8443/)" = 200 ] && break; sleep 1; done
-check "stand-in hub answers through Caddy" test "$(site -o /dev/null -w '%{http_code}' https://deck.test:8443/)" = 200
+export T DEPLOY_TEST=1 DECK_PORT=8790
+export DECK_NGINX_CONF="$T/nginx/conf.d/wow-forever-hub.conf" DECK_APP_DIR="$T/opt/deck-reports"
+export DECK_ENV_FILE="$T/deck-reports.env" DECK_UNIT_DIR="$T/systemd" DECK_BACKUP_DIR="$T/backups"
+export DECK_STORE="$T/store" DEPLOY_CHECK_BASE="http://127.0.0.1:8790"
+CONF="$DECK_NGINX_CONF" UNIT="$T/systemd/deck-reports.service"
 
-echo "== a Caddyfile Caddy refuses is put back"
-cp Caddyfile Caddyfile.good
-# In place, like everything that writes this file: the container follows the file itself
-sed 's/^\tencode zstd gzip$/\tencode zstd gzip\n\tno_such_directive/' Caddyfile.good >Caddyfile.tmp && cat Caddyfile.tmp >Caddyfile
-cp Caddyfile Caddyfile.broken
-deploy "$HUB.run0.log" --token "$TOKEN"; rc=$?
+# The hub's nginx site file as it is on the server (certbot wrote the TLS lines; no final newline)
+printf '%s' 'server {
+    server_name 78.46.228.140.sslip.io;
+    client_max_body_size 10m;
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    listen [::]:443 ssl ipv6only=on; # managed by Certbot
+    listen 443 ssl; # managed by Certbot
+    ssl_certificate /etc/letsencrypt/live/78.46.228.140.sslip.io/fullchain.pem; # managed by Certbot
+    ssl_certificate_key /etc/letsencrypt/live/78.46.228.140.sslip.io/privkey.pem; # managed by Certbot
+    include /etc/letsencrypt/options-ssl-nginx.conf; # managed by Certbot
+    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem; # managed by Certbot
+
+}
+server {
+    if ($host = 78.46.228.140.sslip.io) {
+        return 301 https://$host$request_uri;
+    } # managed by Certbot
+
+
+    listen 80;
+    listen [::]:80;
+    server_name 78.46.228.140.sslip.io;
+    return 404; # managed by Certbot
+
+
+}' >"$CONF"
+cp "$CONF" "$T/original.conf"
+# What certbot's include files hold, and a throwaway certificate
+printf '%s\n' 'ssl_session_cache shared:le_nginx_SSL:10m;' 'ssl_session_timeout 1440m;' 'ssl_session_tickets off;' \
+  'ssl_protocols TLSv1.2 TLSv1.3;' 'ssl_prefer_server_ciphers off;' >"$T/le/options-ssl-nginx.conf"
+openssl dhparam -dsaparam -out "$T/le/ssl-dhparams.pem" 2048 2>/dev/null
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=78.46.228.140.sslip.io \
+  -keyout "$T/le/live/78.46.228.140.sslip.io/privkey.pem" -out "$T/le/live/78.46.228.140.sslip.io/fullchain.pem" 2>/dev/null
+
+cat >"$T/bin/nginx" <<'SH'
+#!/bin/bash
+[ "$1" = -t ] || { echo "unexpected: nginx $*" >&2; exit 1; }
+echo "nginx -t" >>"$T/calls.log"
+docker run --rm -v "$T/nginx/conf.d:/etc/nginx/conf.d:ro" -v "$T/le:/etc/letsencrypt:ro" nginx:alpine nginx -t
+SH
+cat >"$T/bin/systemctl" <<'SH'
+#!/bin/bash
+echo "systemctl $*" >>"$T/calls.log"
+pidf="$T/receiver.pid"
+running() { [ -f "$pidf" ] && kill -0 "$(cat "$pidf")" 2>/dev/null; }
+start() {
+  running && return 0
+  cmd=$(sed -n 's/^ExecStart=//p' "$DECK_UNIT_DIR/deck-reports.service")
+  ( set -a; . "$DECK_ENV_FILE"; set +a; exec $cmd ) >>"$T/receiver.log" 2>&1 &
+  echo $! >"$pidf"
+}
+stop() { running && kill "$(cat "$pidf")"; rm -f "$pidf"; sleep 0.3; }
+case "$*" in
+  "is-active -q deck-reports") running ;;
+  "enable -q deck-reports"|"daemon-reload"|"reload nginx") exit 0 ;;
+  "start deck-reports") start ;;
+  "restart deck-reports") stop; start ;;
+  "disable --now deck-reports") stop ;;
+  *) echo "unexpected: systemctl $*" >&2; exit 1 ;;
+esac
+SH
+printf '#!/bin/sh\necho "(journal of deck-reports)"\n' >"$T/bin/journalctl"
+chmod +x "$T/bin/"*
+export PATH="$T/bin:$PATH"
+deploy() { local log="$1"; shift; : >"$T/calls.log"; bash "$DEPLOY" "$@" >"$log" 2>&1; }
+same_text() { cmp <(sed -e '$a\' "$1") <(sed -e '$a\' "$2"); }   # ignores a missing final newline
+TOKEN=$(sed -n 's/^REPORT_TOKEN="\([A-Za-z0-9_-]*\)".*/\1/p' "$SRC/install-wowup.sh")
+
+echo "== the stand-in"
+check "real nginx accepts the server's site file as it is" bash "$T/bin/nginx" -t
+
+echo "== nginx refuses: the old file comes back"
+sed 's/^    client_max_body_size 10m;$/    client_max_body_size 10m;\n    no_such_directive on;/' "$T/original.conf" >"$T/broken.conf"
+cat "$T/broken.conf" >"$CONF"
+deploy "$T/run0.log"; rc=$?
 check "deploy stops (exit $rc)" test "$rc" -ne 0
-check "  and says why" grep -q "Caddy refused the new Caddyfile" "$HUB.run0.log"
-check "  the Caddyfile is exactly as before" cmp Caddyfile Caddyfile.broken
-check "  and the hub still answers" test "$(site -o /dev/null -w '%{http_code}' https://deck.test:8443/)" = 200
-cat Caddyfile.good >Caddyfile
+check "  and says why" grep -q "nginx refused the new config" "$T/run0.log"
+check "  the site file is exactly as before" cmp "$CONF" "$T/broken.conf"
+check "  nginx was not reloaded" bash -c "! grep -q 'reload nginx' '$T/calls.log'"
+stop_receiver; rm -rf "$T/opt" "$T/deck-reports.env" "$UNIT"
+cat "$T/original.conf" >"$CONF"
 
-echo "== deploy"
-check "a short token is refused" bash -c "! DEPLOY_TEST=1 bash '$DEPLOY' --hub '$HUB' --token short"
-deploy "$HUB.run1.log" --token "$TOKEN"; rc=$?
+echo "== first deploy"
+deploy "$T/run1.log"; rc=$?
 check "deploy finishes (exit $rc)" test "$rc" -eq 0
-check "  and checks itself" grep -q "Checked: health ok, reports without the token refused, the hub still answers" "$HUB.run1.log"
-check "  prints the installer settings" grep -q "REPORT_URL=\"https://deck.test/deck-report\"" "$HUB.run1.log"
-check "  but not the reading password" bash -c "! grep -q \"\$(sed -n 's/^DECK_READ_PASSWORD=//p' .env)\" '$HUB.run1.log'"
-check "receiver copied" cmp "$HERE/../server/receiver.py" deck-reports/receiver.py
-check ".env got the token and a password, kept the rest" bash -c "grep -qx 'DECK_REPORT_TOKEN=$TOKEN' .env && grep -qE '^DECK_READ_PASSWORD=.{20,}$' .env && grep -qx 'SOMETHING=else' .env"
-check "Caddyfile has the route once, the hub's proxy untouched" bash -c "[ \"\$(grep -c 'reverse_proxy deck-reports:8080' Caddyfile)\" = 1 ] && grep -q 'reverse_proxy hub:3000' Caddyfile"
-check "the file from before is kept" cmp Caddyfile.before-deck-reports Caddyfile.good
-check "receiver runs as nobody, read-only" bash -c "[ \"\$(docker inspect -f '{{.Config.User}} {{.HostConfig.ReadonlyRootfs}}' \$(cd '$HUB' && docker compose ps -q deck-reports))\" = '65534:65534 true' ]"
-NAME=20261206-120000_setup_ok.txt
-code=$(site -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H "X-WowUp-Report: $NAME" \
-  -H 'X-WowUp-Device: deck-1' --data-binary 'Ergebnis: OK' https://deck.test:8443/deck-report)
-check "a report through Caddy is taken ($code)" test "$code" = 201
-check "  and lands in the store" bash -c "grep -qx 'Ergebnis: OK' '$HUB/store/deck-1/$NAME'"
-caddy_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(dc ps -q caddy)")
-check "  the receiver logs the sender's address, not Caddy's ($caddy_ip)" bash -c "cd '$HUB' && docker compose logs deck-reports | grep ' 201 ' | grep ' deck-1 ' | grep -qv ' 201 $caddy_ip '"
-PW=$(sed -n 's/^DECK_READ_PASSWORD=//p' .env)
-check "the list needs the password" test "$(site -o /dev/null -w '%{http_code}' https://deck.test:8443/deck-report/)" = 401
-check "  and shows the report with it" bash -c "curl -sk --resolve deck.test:8443:127.0.0.1 -u 'x:$PW' https://deck.test:8443/deck-report/ | grep -q '$NAME'"
-check "  and the report reads back" bash -c "curl -sk --resolve deck.test:8443:127.0.0.1 -u 'x:$PW' https://deck.test:8443/deck-report/deck-1/$NAME | grep -qx 'Ergebnis: OK'"
-check "the hub still answers everything else" test "$(site -o /dev/null -w '%{http_code}' https://deck.test:8443/some/page)" = 404
+check "  takes the token from install-wowup.sh" grep -qx "REPORT_TOKEN=$TOKEN" "$DECK_ENV_FILE"
+check "  makes a reading password, root only" bash -c "grep -qE '^READ_PASSWORD=.{20,}$' '$DECK_ENV_FILE' && [ \"\$(stat -c %a '$DECK_ENV_FILE')\" = 600 ]"
+check "  does not print the password" bash -c "! grep -q \"\$(sed -n 's/^READ_PASSWORD=//p' '$DECK_ENV_FILE')\" '$T/run1.log'"
+check "  copies the receiver" cmp "$SRC/server/receiver.py" "$DECK_APP_DIR/receiver.py"
+check "  unit runs it as a throwaway user on 127.0.0.1:8790" bash -c "grep -q '^DynamicUser=yes' '$UNIT' && grep -q 'receiver.py 8790 ' '$UNIT' && grep -qx 'BIND=127.0.0.1' '$DECK_ENV_FILE'"
+if command -v systemd-analyze >/dev/null; then
+  check "  systemd accepts the unit (systemd-analyze verify)" systemd-analyze verify "$UNIT"
+fi
+check "  route sits in front of the hub's location /, once" bash -c "[ \"\$(grep -c 'location ^~ /deck-report' '$CONF')\" = 1 ] && awk '/location \\^~ \\/deck-report/ {r=NR} /location \\/ \\{/ {h=NR} END {exit !(r && h && r < h)}' '$CONF'"
+check "  forwards the sender's address, not a chain" grep -q 'proxy_set_header X-Forwarded-For \$remote_addr;' "$CONF"
+check "  real nginx accepts the new file" bash "$T/bin/nginx" -t
+check "  nginx tested, then reloaded" awk '/nginx -t/ && !t { t = NR } /reload nginx/ { r = NR } END { exit !(t && r && t < r) }' "$T/calls.log"
+newest=$(ls -1t "$T/backups/"wow-forever-hub.conf.* 2>/dev/null | head -n 1)
+check "  the old file is backed up" same_text "$newest" "$T/original.conf"
+check "  checks itself" grep -q "Checked: health ok, a report without the token is refused" "$T/run1.log"
+NAME=20261206-123000_setup_ok.txt
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H "X-WowUp-Report: $NAME" \
+  -H 'X-WowUp-Device: deck-1' -H 'X-Forwarded-For: 198.51.100.7' --data-binary 'Ergebnis: OK' http://127.0.0.1:8790/deck-report)
+check "a report with the token is taken ($code)" test "$code" = 201
+check "  and lands in the store" grep -qx 'Ergebnis: OK' "$DECK_STORE/deck-1/$NAME"
+check "  the log has the address nginx passes on" grep -q " 201 198.51.100.7 deck-1 $NAME" "$T/receiver.log"
+PW=$(sed -n 's/^READ_PASSWORD=//p' "$DECK_ENV_FILE")
+check "the list needs the password, and shows the report with it" bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8790/deck-report/)\" = 401 ] && curl -s -u 'x:$PW' http://127.0.0.1:8790/deck-report/ | grep -q '$NAME'"
 
 echo "== run again"
-cp Caddyfile Caddyfile.after1; cp .env .env.after1
-deploy "$HUB.run2.log" --token "$TOKEN"; rc=$?
+cp "$CONF" "$T/after1.conf"; cp "$DECK_ENV_FILE" "$T/after1.env"; cp "$UNIT" "$T/after1.unit"
+deploy "$T/run2.log"; rc=$?
 check "second run finishes (exit $rc)" test "$rc" -eq 0
-check "  changes nothing" bash -c "cmp Caddyfile Caddyfile.after1 && cmp .env .env.after1"
-check "  the report is still there" test -f "$HUB/store/deck-1/$NAME"
-deploy "$HUB.run3.log" --token other-token-0123456789; rc=$?
-check "a new token is taken (exit $rc)" bash -c "[ $rc -eq 0 ] && grep -qx 'DECK_REPORT_TOKEN=other-token-0123456789' .env && [ \"\$(grep -c '^DECK_REPORT_TOKEN=' .env)\" = 1 ]"
-check "  the old token no longer works" test "$(site -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" --data-binary x https://deck.test:8443/deck-report)" = 401
-check "  the password stayed" grep -qx "DECK_READ_PASSWORD=$PW" .env
-check "a foreign override file is not touched" bash -c "mv docker-compose.override.yml ours.yml && printf 'services: {}\n' >docker-compose.override.yml && ! DEPLOY_TEST=1 DEPLOY_INSECURE=1 DEPLOY_CHECK_PORT=8443 DECK_STORE='$HUB/store' bash '$DEPLOY' --hub '$HUB' --token '$TOKEN' && grep -qx 'services: {}' docker-compose.override.yml; s=\$?; mv ours.yml docker-compose.override.yml; exit \$s"
+check "  changes nothing" bash -c "cmp '$CONF' '$T/after1.conf' && cmp '$DECK_ENV_FILE' '$T/after1.env' && cmp '$UNIT' '$T/after1.unit'"
+check "  neither restarts the receiver nor reloads nginx" bash -c "! grep -q -E 'restart deck-reports|reload nginx' '$T/calls.log'"
+deploy "$T/run3.log" --token other-token-0123456789; rc=$?
+check "a new token is taken and the receiver restarted (exit $rc)" bash -c "[ $rc -eq 0 ] && grep -qx 'REPORT_TOKEN=other-token-0123456789' '$DECK_ENV_FILE' && [ \"\$(grep -c '^REPORT_TOKEN=' '$DECK_ENV_FILE')\" = 1 ] && grep -q 'restart deck-reports' '$T/calls.log'"
+check "  the old token no longer works" test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" --data-binary x http://127.0.0.1:8790/deck-report)" = 401
+check "  the password stayed" grep -qx "READ_PASSWORD=$PW" "$DECK_ENV_FILE"
+check "a short token is refused" bash -c "! bash '$DEPLOY' --token short"
+
+echo "== a taken port"
+stop_receiver; rm -f "$UNIT"
+python3 -m http.server 8790 --bind 127.0.0.1 >/dev/null 2>&1 & other=$!; sleep 0.5
+deploy "$T/run4.log"; rc=$?
+kill "$other" 2>/dev/null; wait "$other" 2>/dev/null
+check "deploy stops when port 8790 is someone else's (exit $rc)" bash -c "[ $rc -ne 0 ] && grep -q 'port 8790 on this server is taken' '$T/run4.log'"
+
+echo "== remove"
+deploy "$T/run5.log"; deploy "$T/run6.log" --remove; rc=$?
+check "remove finishes (exit $rc)" test "$rc" -eq 0
+check "  the site file is as it was" same_text "$CONF" "$T/original.conf"
+check "  real nginx accepts it" bash "$T/bin/nginx" -t
+check "  receiver stopped, unit, settings and copy gone" bash -c "! test -e '$T/receiver.pid' && ! test -e '$UNIT' && ! test -e '$DECK_ENV_FILE' && ! test -e '$DECK_APP_DIR'"
+check "  the reports stay" test -f "$DECK_STORE/deck-1/$NAME"
+
+echo "== the receiver on the server's Python (3.8)"
+check "receiver tests pass under Python 3.8" docker run --rm -v "$SRC:/w:ro" python:3.8-alpine \
+  sh -c 'apk add -q --no-progress bash curl coreutils >/dev/null 2>&1 && bash /w/tests/test-receiver.sh'
 
 echo
-echo "Passed: $PASS  Failed: $FAILED   (logs: $HUB.*.log until the next run)"
+echo "Passed: $PASS  Failed: $FAILED   (files in $T)"
 [ "$FAILED" -eq 0 ]

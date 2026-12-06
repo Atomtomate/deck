@@ -40,6 +40,6 @@ the same launcher again picks up the fix.
 | `WowUp-installieren.desktop` | the launcher the player downloads |
 | `Anleitung-WowUp.md` | the player's guide (German) |
 | `server/` | the report receiver and its deploy script (see [server/README.md](server/README.md)) |
-| `tests/` | `run-tests.sh` (setup, launcher, call home, receiver), `test-deploy.sh` (needs Docker) |
+| `tests/` | `run-tests.sh` (setup, launcher, call home, receiver), `test-deploy.sh` (server deploy; needs Docker) |
 | `docs/addons.md` | why these addons, and what was left out |
 | `docs/companion.md` | where the Forever Friends addon and companion would fit in |
