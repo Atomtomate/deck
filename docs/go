@@ -1,0 +1,38 @@
+#!/bin/bash
+# The WowUp setup without a browser. The player pastes this line into Konsole:
+#
+#   curl -fsSL https://atomtomate.github.io/deck/go | bash
+#
+# It does what WowUp-installieren.desktop does: downloads the newest release's install-wowup.sh
+# and runs it only if it arrived complete (its last line is # WOWUP-SETUP-END), with the
+# progress window. The setup runs on its own (setsid), so closing the terminal does not stop it.
+# Everything is inside main, which only the very last line calls: if this file arrives cut off,
+# bash runs nothing.
+main() {
+  local url="${WOWUP_SETUP_URL:-https://github.com/Atomtomate/deck/releases/latest/download/install-wowup.sh}"
+  local file="/tmp/wowup-setup.sh"
+  local fail="Die Einrichtung konnte nicht geladen werden. Bitte prüfe die Internetverbindung und versuche es noch einmal."
+  echo
+  echo "Die WowUp-Einrichtung wird geladen …"
+  rm -f "$file"
+  if ! curl -fsSL --retry 3 --connect-timeout 20 --max-time 120 -o "$file" "$url" </dev/null ||
+     ! grep -qx '# WOWUP-SETUP-END' "$file"; then
+    echo
+    echo "$fail"
+    echo
+    if command -v kdialog >/dev/null 2>&1; then
+      kdialog --title WowUp-Einrichtung --error "$fail" >/dev/null 2>&1 </dev/null &
+    fi
+    return 1
+  fi
+  if command -v setsid >/dev/null 2>&1; then
+    WOWUP_GUI=1 setsid -f bash "$file" >/dev/null 2>&1 </dev/null
+  else
+    WOWUP_GUI=1 nohup bash "$file" >/dev/null 2>&1 </dev/null &
+  fi
+  echo
+  echo "Die Einrichtung läuft jetzt in einem eigenen Fenster."
+  echo "Dieses schwarze Fenster kannst du schließen."
+  echo
+}
+main
