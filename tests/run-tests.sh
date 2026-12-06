@@ -11,7 +11,15 @@ REAL_SCRIPT="$SETUP_DIR/install-wowup.sh"
 # The tests run a copy with REPORT_URL emptied, so they never call home to the real server
 # (test 8b points the copy at a local receiver instead).
 SCRIPT="$(mktemp -d)/install-wowup.sh"
-sed 's|^REPORT_URL="[^"$]*"|REPORT_URL=""|' "$REAL_SCRIPT" >"$SCRIPT"
+# The copy also takes the addons and its own new releases from a local stand-in for GitHub,
+# WowInterface and the server (tests/fake-addon-sources.py on port 8768), so the tests never
+# depend on those sites. A test can still set any of these itself.
+SOURCES_URL=http://127.0.0.1:8768
+TEST_SOURCES="export WOWUP_GITHUB_API=\"\${WOWUP_GITHUB_API:-$SOURCES_URL/gh}\" WOWUP_WOWI_API=\"\${WOWUP_WOWI_API:-$SOURCES_URL/wowi}\"
+export WOWUP_ADDON_MIRROR=\"\${WOWUP_ADDON_MIRROR-$SOURCES_URL/mirror}\" WOWUP_RETRY_SLEEP=\"\${WOWUP_RETRY_SLEEP:-0}\"
+export WOWUP_SETUP_URL=\"\${WOWUP_SETUP_URL:-$SOURCES_URL/release/install-wowup.sh}\""
+sed 's|^REPORT_URL="[^"$]*"|REPORT_URL=""|' "$REAL_SCRIPT" |
+  awk -v inj="$TEST_SOURCES" '{ print } /^set -uo pipefail$/ { print inj }' >"$SCRIPT"
 LAUNCHER="$SETUP_DIR/WowUp-installieren.desktop"
 ROOT="${TEST_ROOT:-/tmp/wowup-test}"
 FAKE_HOME="$ROOT/home"
@@ -132,6 +140,45 @@ EOF
   [ -f "$CACHE/Spoken-Manager.AppImage" ] && cp "$CACHE/Spoken-Manager.AppImage" "$FAKE_HOME/Applications/"
 }
 
+run_setup_env() {  # run_setup_env <script> <logfile> VAR=value...: run_setup with more settings
+  local script="$1" log="$2"; shift 2
+  env -i HOME="$FAKE_HOME" PATH="/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 \
+    WOWUP_SEARCH_ROOTS="$FAKE_HOME:$SD" WOWUP_NO_START=1 WOWUP_NO_POPUPS=1 "$@" bash "$script" >"$log" 2>&1
+}
+
+# The stand-in for GitHub, WowInterface and the server (see TEST_SOURCES above), beside $ROOT
+# (which the fake Deck replaces). Started on its own (setsid), so a bare "wait" does not wait
+# for it; its log tells which files were downloaded.
+SOURCES="$ROOT-sources" SOURCES_LOG="$ROOT-sources.log"
+make_sources() {  # make_sources [Questie version]
+  rm -rf "$SOURCES" && python3 "$HERE/fake-addon-sources.py" "$SOURCES" "$SOURCES_URL" "$@" && mkdir -p "$SOURCES/release"
+}
+make_sources
+[ -f "$ROOT-sources.pid" ] && kill "$(cat "$ROOT-sources.pid")" 2>/dev/null
+: >"$SOURCES_LOG"
+setsid -f bash -c 'echo $$ >"$1.pid"; exec python3 -m http.server 8768 --bind 127.0.0.1 --directory "$1" >>"$1.log" 2>&1' _ "$SOURCES"
+trap 'kill "$(cat "$ROOT-sources.pid" 2>/dev/null)" 2>/dev/null' EXIT
+for _ in $(seq 50); do curl -s -o /dev/null "$SOURCES_URL/" && break; sleep 0.1; done
+# Stand-ins for an open WowUp and Spoken Manager (the setup recognizes them by their names)
+FAKEBIN="$ROOT-bin"
+mkdir -p "$FAKEBIN" && cp "$(command -v sleep)" "$FAKEBIN/wowup" && cp "$(command -v sleep)" "$FAKEBIN/spoken-manager"
+open_app() { setsid -f "$FAKEBIN/$1" 900 >/dev/null 2>&1 </dev/null; sleep 0.5; }
+is_open() { pgrep -f "$FAKEBIN/$1" >/dev/null; }
+close_apps() { pkill -f "$FAKEBIN/" 2>/dev/null; sleep 0.5; }
+set_pref() {  # set_pref <key> <JSON value>: changes one WowUp setting
+  python3 - "$PREFS" "$1" "$2" <<'PY'
+import json, sys
+p = json.load(open(sys.argv[1], encoding="utf-8"))
+p[sys.argv[2]] = json.loads(sys.argv[3])
+json.dump(p, open(sys.argv[1], "w", encoding="utf-8"))
+PY
+}
+ADDON_FOLDERS="Questie QuestieDB Pawn Baganator Syndicator TomTom GTFO DialogueUI WhatsTraining Dejunk MinimapButtonButton"
+addons_in() {  # addons_in <AddOns folder>: every addon of ADDONS_JSON is there, with its .toc
+  local f
+  for f in $ADDON_FOLDERS; do [ -f "$1/$f/$f.toc" ] || return 1; done
+}
+
 echo "== Test 1: first run on a fake Steam Deck with leftovers of an earlier attempt"
 make_fake_deck
 run_setup "$SCRIPT" "$ROOT/run1.log"; rc=$?
@@ -168,10 +215,15 @@ check "old downloads left alone" test -f "$FAKE_HOME/Downloads/WowUp-2.25.5.AppI
 check "report on the desktop says OK" grep -q "^Ergebnis: OK$" "$REPORT"
 check "report has the full log" grep -q "Schritt 4 von 6" "$REPORT"
 check "report has the details section" grep -q "Details für die Fehlersuche" "$REPORT"
-check "report lists the selected game's AddOns folder" grep -q "AddOns (9): Questie, SpokenBossesAudio_deDE, " "$REPORT"
+check "report lists the selected game's AddOns folder" grep -q "AddOns (19): Baganator, Dejunk, DialogueUI, GTFO, MinimapButtonButton, Pawn, Questie, QuestieDB, SpokenBossesAudio_deDE, " "$REPORT"
 check "report lists earlier WowUp files" grep -q "Downloads/WowUp-2.25.5.AppImage" "$REPORT"
 check "report shows the moved shortcuts" grep -q "Alte Verknüpfung beiseitegelegt: gearlever_wowup_ab12cd.desktop" "$REPORT"
 check "no leftover temporary files" bash -c "! ls -d '$STATE'/tmp.* '$STATE'/icon.* '$STATE'/protokoll.tmp 2>/dev/null"
+# The addons (from tests/fake-addon-sources.py, which covers each kind of source)
+check "all 10 addons installed, in both WoW: Forever" bash -c "$(declare -f addons_in); addons_in '$ADDONS' && addons_in '$OLD_FOREVER/Interface/AddOns'"
+check "a source that fails its checks falls back to the next (Dejunk: WowInterface, GTFO: the copy)"   bash -c "grep -q 'Addon installiert: Dejunk (WowInterface' '$ROOT/run1.log' && grep -q 'Addon installiert: GTFO (Kopie' '$ROOT/run1.log'"
+check "closing message says they are installed, no import steps"   bash -c "grep -q 'Die Addons sind installiert' '$ROOT/run1.log' && ! grep -q 'Addons importieren/exportieren' '$ROOT/run1.log'"
+check "self-update installed, started at login" grep -qx "Exec=\"$STATE/self-update.sh\" --login" "$AUTOSTART/wowup-setup-update.desktop"
 # German voices
 check "Spoken Manager AppImage installed, executable, larger than 50 MB" bash -c "[ -x '$FAKE_HOME/Applications/Spoken-Manager.AppImage' ] && [ \$(stat -c %s '$FAKE_HOME/Applications/Spoken-Manager.AppImage') -gt 50000000 ]"
 check "Spoken start helper is executable" test -x "$FAKE_HOME/Applications/spoken-start.sh"
@@ -191,7 +243,8 @@ check "report has the voices' status" bash -c "grep -q 'Spoken Manager und deuts
 check "final message mentions the German voices" grep -q "Die deutschen Stimmen laden jetzt von selbst" "$ROOT/run1.log"
 mkdir -p "$CACHE" && cp -f "$FAKE_HOME/Applications/WowUp.AppImage" "$FAKE_HOME/Applications/Spoken-Manager.AppImage" "$CACHE/" 2>/dev/null
 
-echo "== Test 2: running it again changes nothing"
+echo "== Test 2: running it again changes nothing (WowUp and the Spoken Manager are open)"
+open_app wowup
 run_setup "$SCRIPT" "$ROOT/run2.log"; rc=$?
 check "second run finishes without error (exit $rc)" test "$rc" -eq 0
 check "second run skips the download" grep -q "WowUp ist schon auf dem neuesten Stand" "$ROOT/run2.log"
@@ -199,6 +252,9 @@ check "second run skips the Spoken Manager download" grep -q "Spoken Manager ist
 check "no duplicate installations" prefs_check 'len(inst) == 4 and len({i["id"] for i in inst}) == 4'
 check "own shortcuts are not moved aside" test -x "$APPS/wowup.desktop" -a -x "$FAKE_HOME/Desktop/WowUp.desktop" -a -x "$APPS/spoken-manager.desktop" -a -x "$FAKE_HOME/Desktop/Spoken-Manager.desktop"
 check "report still says OK" grep -q "^Ergebnis: OK$" "$REPORT"
+check "WowUp's settings already right: the open WowUp is not closed"   bash -c "grep -q 'WowUp ist schon richtig eingerichtet' '$ROOT/run2.log' && pgrep -f '$FAKEBIN/[w]owup'"
+check "addons already newest: not downloaded again" test "$(grep -c '"GET /dl/Questie/Questie/Questie-v10.0.0.zip' "$SOURCES_LOG")" -eq 1
+close_apps
 
 echo "== Test 2a: the closing message's button for the picture guide"
 STUBS="$ROOT/stubs"; mkdir -p "$STUBS"
@@ -212,12 +268,13 @@ cat >"$STUBS/xdg-open" <<'EOF'
 printf '%s\n' "$*" >>"$STUB_LOG/xdg-open.log"
 EOF
 chmod +x "$STUBS/kdialog" "$STUBS/xdg-open"
-run_with_popups() {  # run_with_popups <logfile> <kdialog exit code: 0 = guide button, 1 = OK>
+run_with_popups() {  # run_with_popups <logfile> <kdialog exit code: 0 = guide button, 1 = OK> [VAR=value...]
+  local log="$1" answer="$2"; shift 2
   rm -f "$ROOT/kdialog.log" "$ROOT/xdg-open.log"
   env -i HOME="$FAKE_HOME" PATH="$STUBS:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 DISPLAY=:99 \
-    STUB_LOG="$ROOT" KDIALOG_ANSWER="$2" \
+    STUB_LOG="$ROOT" KDIALOG_ANSWER="$answer" WOWUP_FLATPAK_SYSTEM_DIR="$ROOT/no-flatpak" \
     WOWUP_SEARCH_ROOTS="$FAKE_HOME:$SD" WOWUP_NO_START=1 WOWUP_NO_POPUPS=0 \
-    bash "$SCRIPT" >"$1" 2>&1
+    "$@" bash "$SCRIPT" >"$log" 2>&1
   sleep 1   # the browser is started in the background
 }
 run_with_popups "$ROOT/run2a.log" 0; rc=$?
@@ -228,6 +285,18 @@ check "closing message is short (under 700 characters)" test "$(wc -m <"$ROOT/kd
 check "the button opens the guide at the WowUp step" grep -qx "https://atomtomate.github.io/deck/#wowup" "$ROOT/xdg-open.log"
 run_with_popups "$ROOT/run2a2.log" 1
 check "OK opens nothing" test ! -e "$ROOT/xdg-open.log"
+# SteamOS's Firefox icon only offers to install Firefox: without an installed browser there is
+# no guide button, the message points to the guide on the phone
+printf 'NAME="SteamOS"\nID=steamos\n' >"$ROOT/os-release-steamos"
+run_with_popups "$ROOT/run2a3.log" 0 WOWUP_OS_RELEASE="$ROOT/os-release-steamos"
+check "SteamOS without a browser: a plain closing message, no guide button" \
+  bash -c "grep -q -- '--msgbox WowUp ist installiert' '$ROOT/kdialog.log' && ! grep -q -- '--yes-label' '$ROOT/kdialog.log'"
+check "  it points to the guide on the phone" grep -q "Bilder dazu: in der Anleitung auf dem Handy, ab Schritt 4\.$" "$ROOT/kdialog.log"
+check "  and opens no browser" test ! -e "$ROOT/xdg-open.log"
+mkdir -p "$FAKE_HOME/.local/share/flatpak/app/org.mozilla.firefox"
+run_with_popups "$ROOT/run2a4.log" 0 WOWUP_OS_RELEASE="$ROOT/os-release-steamos"
+check "SteamOS with Firefox installed: the guide button opens it" grep -qx "https://atomtomate.github.io/deck/#wowup" "$ROOT/xdg-open.log"
+rm -rf "$FAKE_HOME/.local/share/flatpak"
 
 echo "== Test 2b: WoW: Forever on the SD card (newest played)"
 SDFOREVER="$SD/steamapps/compatdata/43/pfx/drive_c/Program Files (x86)/World of Warcraft/_forever_"
@@ -256,7 +325,7 @@ for cmd in "bash /tmp/wowup-setup.sh" "tee -a /home/deck/.local/share/wowup-setu
   check "does not match: ${cmd:0:60}" bash -c '! printf "%s\n" "$1" | grep -qE "$2"' _ "$cmd" "$pattern"
 done
 
-echo "== Test 4: addon list for WowUp's Import"
+echo "== Test 4: addon list for WowUp's Import (the fallback while an addon is missing)"
 with_list() {  # with_list <script to write> <new content of ADDON_IMPORT_JSON>
   python3 - "$SCRIPT" "$1" "$2" <<'PY'
 import re, sys
@@ -268,8 +337,10 @@ open(sys.argv[2], "w", encoding="utf-8").write(new)
 PY
 }
 rm -f "$FAKE_HOME/Desktop/WowUp-Addonliste.txt"
-run_setup "$SCRIPT" "$ROOT/run4.log"; rc=$?
-check "setup with the addon list finishes (exit $rc)" test "$rc" -eq 0
+rm -rf "$ADDONS/MinimapButtonButton"   # only on the server, and without the server's copies:
+run_setup_env "$SCRIPT" "$ROOT/run4.log" WOWUP_ADDON_MIRROR=; rc=$?
+check "setup with an addon missing finishes (exit $rc)" test "$rc" -eq 0
+check "a missing addon is a Hinweis, by name" grep -q "Diese Addons fehlen noch .*: MinimapButtonButton (Code: ADDONS-MISSING)" "$ROOT/run4.log"
 check "addon list saved compactly, for WoW: Forever" grep -q '^{"client_type":"Forever","addons":\[{"name":"Questie","provider_name":"Wago","id":"qv634BKb"}' "$STATE/addon-liste.txt"
 check "every entry has a provider WowUp knows and an ID; Spoken left out" json_check "$STATE/addon-liste.txt" \
   'len(d["addons"]) >= 1 and all(a["provider_name"] in ("Wago", "GitHub") and a["id"] and a["name"] for a in d["addons"]) and all("/" in a["id"] for a in d["addons"] if a["provider_name"] == "GitHub") and not any("spoken" in a["name"].lower() for a in d["addons"])'
@@ -283,6 +354,13 @@ with_list "$ROOT/install-broken-list.sh" '{"client_type": "Forever", "addons": [
 run_setup "$ROOT/install-broken-list.sh" "$ROOT/run4b.log"; rc=$?
 check "a broken addon list stops the setup (exit $rc)" test "$rc" -eq 1
 check "with its own error code" grep -q "Fehlercode: ADDON-LIST" "$ROOT/run4b.log"
+
+echo "== Test 4a: the addons on later runs"
+sed -i 's/^## Version: 4.0$/## Version: 4.1-wowup/' "$ADDONS/TomTom/TomTom.toc"   # WowUp updated it
+make_sources 10.1.0                                                               # a new Questie release
+run_setup "$SCRIPT" "$ROOT/run4i.log"
+check "an addon WowUp updated is left alone" grep -qx '## Version: 4.1-wowup' "$ADDONS/TomTom/TomTom.toc"
+check "an author's new release is installed" grep -qx '## Version: 10.1.0' "$ADDONS/Questie/Questie.toc"
 
 echo "== Test 4b: bundled addons (zips WowUp cannot install)"
 mkdir -p "$ROOT/zips"
@@ -654,6 +732,24 @@ check "it says the setup is already running" grep -q "läuft schon in einem ande
 check "settings untouched by the second setup" prefs_check 'len(inst) == 4'
 check "report of the first setup not overwritten" grep -q "^Ergebnis: OK$" "$REPORT"
 
+echo "== Test 5c: the self-update"
+upd() { env -i HOME="$FAKE_HOME" PATH="/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 WOWUP_SEARCH_ROOTS="$FAKE_HOME:$SD" "$STATE/self-update.sh" --now; }
+runs() { grep -c 'Einrichtung startet (neue Version)' "$STATE/update.log" 2>/dev/null; }
+touch "$STATE/update-weekly"
+sed 's/^SETUP_VERSION="[^"]*"/SETUP_VERSION="test-neu"/' "$SCRIPT" >"$SOURCES/release/install-wowup.sh"
+open_app wowup; set_pref selected_language '"en"'
+upd; upd
+check "a new release runs once, by itself, and becomes the installed version"   bash -c "[ $(runs) -eq 1 ] && cmp -s '$SOURCES/release/install-wowup.sh' '$STATE/installed-setup.sh'"
+check "  it does not close the open WowUp (the setting waits)" bash -c "pgrep -f '$FAKEBIN/[w]owup' && grep -q '\"selected_language\": \"en\"' '$PREFS'"
+close_apps
+printf '#!/bin/bash
+exit 1
+# WOWUP-SETUP-END
+' >"$SOURCES/release/install-wowup.sh"
+for _ in 1 2 3 4; do upd; done
+check "a release that fails is tried three times, then no more" test "$(runs)" -eq 4
+run_setup "$SCRIPT" "$ROOT/run5c.log"   # back to the tests' own version
+
 echo "== Test 6: WowUp cannot start at all"
 mv "$FAKE_HOME/Applications/WowUp.AppImage" "$ROOT/WowUp.AppImage.real"
 printf '#!/bin/sh\necho "simulated crash" >&2\nexit 1\n' >"$FAKE_HOME/Applications/WowUp.AppImage"
@@ -713,6 +809,50 @@ launch "http://127.0.0.1:8765/crlf.sh" "$ROOT/run8c.log"
 check "launcher refuses a copy with Windows line endings" grep -q "konnte nicht geladen werden" "$ROOT/run8c.log"
 launch "http://127.0.0.1:8765/missing.sh" "$ROOT/run8d.log"
 check "launcher explains a failed download" grep -q "konnte nicht geladen werden" "$ROOT/run8d.log"
+
+echo "== Test 8c: the line the player pastes into Konsole (docs/go), no browser needed"
+GO="$SETUP_DIR/docs/go"
+LINE='curl -fsSL https://atomtomate.github.io/deck/go | bash'
+go_run() {  # go_run <setup url> <logfile>: the start script, fed to bash the way "curl … | bash" does
+  env -i HOME="$FAKE_HOME" PATH="$ROOT/bin:/usr/bin:/bin" LANG=C.UTF-8 WOWUP_SETUP_URL="$1" \
+    WOWUP_SEARCH_ROOTS="$FAKE_HOME:$SD" WOWUP_NO_START=1 WOWUP_NO_POPUPS=1 bash <"$GO" >"$2" 2>&1
+}
+setup_pid() { pgrep -o -f "[b]ash /tmp/wowup-setup.sh"; }
+wait_setup() {  # waits for the detached setup to start, notes its session, waits for its end
+  local i p=""
+  for i in $(seq 1 50); do p="$(setup_pid)" && break; sleep 0.1; done
+  [ -n "$p" ] && ps -o sid= -p "$p" | tr -d ' ' >"$ROOT/go-sid"
+  for i in $(seq 1 300); do setup_pid >/dev/null || return 0; sleep 1; done
+  return 1
+}
+touch "$ROOT/go-start"; sleep 1
+go_run "http://127.0.0.1:8765/install-wowup.sh" "$ROOT/run8e.log"; rc=$?
+wait_setup
+check "pasted line: the setup runs on its own and finishes (exit $rc)" \
+  bash -c "[ $rc -eq 0 ] && [ '$REPORT' -nt '$ROOT/go-start' ] && grep -q '^Ergebnis: OK$' '$REPORT'"
+check "  in its own session, so closing Konsole does not stop it" \
+  bash -c "[ -s '$ROOT/go-sid' ] && [ \"\$(cat '$ROOT/go-sid')\" != \"\$(ps -o sid= -p $$ | tr -d ' ')\" ]"
+check "  Konsole says the black window may be closed" grep -q "Dieses schwarze Fenster kannst du schließen" "$ROOT/run8e.log"
+go_run "http://127.0.0.1:8765/cut-off.sh" "$ROOT/run8f.log"; rc=$?
+check "pasted line refuses a cut-off setup (exit $rc)" bash -c "[ $rc -eq 1 ] && grep -q 'konnte nicht geladen werden' '$ROOT/run8f.log' && ! pgrep -f '[b]ash /tmp/wowup-setup.sh'"
+go_run "http://127.0.0.1:8765/crlf.sh" "$ROOT/run8g.log"
+check "  and a copy with Windows line endings" grep -q "konnte nicht geladen werden" "$ROOT/run8g.log"
+go_run "http://127.0.0.1:8765/missing.sh" "$ROOT/run8h.log"
+check "  and explains a failed download" grep -q "konnte nicht geladen werden" "$ROOT/run8h.log"
+# If the start script itself arrives cut off (at any point), bash must run nothing
+mkdir -p "$ROOT/bin-curllog"; rm -f "$ROOT/curl-calls.log"
+printf '#!/bin/sh\necho "$*" >>"%s/curl-calls.log"\nexit 1\n' "$ROOT" >"$ROOT/bin-curllog/curl"; chmod +x "$ROOT/bin-curllog/curl"
+size=$(wc -c <"$GO")
+for n in $(seq 1 7 $((size - 2))); do
+  head -c "$n" "$GO" | env -i HOME="$FAKE_HOME" PATH="$ROOT/bin-curllog:/usr/bin:/bin" bash >/dev/null 2>&1
+done
+check "a cut-off copy of the start script runs nothing (every cut point)" test ! -e "$ROOT/curl-calls.log"
+check "  while the whole script does run" \
+  bash -c "env -i PATH='$ROOT/bin-curllog:/usr/bin:/bin' HOME='$FAKE_HOME' bash <'$GO' >/dev/null 2>&1; [ -s '$ROOT/curl-calls.log' ]"
+check "the start script fetches the same release file as the launcher" \
+  bash -c "a=\"\$(grep -o 'https://github.com/Atomtomate/deck/releases/latest/download/install-wowup.sh' '$GO')\"; [ -n \"\$a\" ] && grep -qF \"'\$a'\" '$LAUNCHER'"
+check "the start script has no Windows line endings" bash -c "! grep -q \$'\r' '$GO'"
+check "the line in its header is the one the guide shows" bash -c "grep -qF '#   $LINE' '$GO' && grep -qF '$LINE' '$SETUP_DIR/docs/index.html'"
 kill "$server" 2>/dev/null
 
 echo "== Test 8b: call home (reports to the helper's server)"
@@ -812,8 +952,8 @@ echo "== Test 13: the WoW-Helfer window"
 check "WoW-Helfer tests pass (tests/test-helfer.sh)" bash "$HERE/test-helfer.sh"
 check "the picture guide has every section the setup and the helper link to" \
   bash -c 'for id in wowup addons; do grep -q "id=.$id." "$1" || exit 1; done' _ "$SETUP_DIR/docs/index.html"
-check "the guide's download button is the launcher of the newest release" \
-  grep -q 'href="https://github.com/Atomtomate/deck/releases/latest/download/WowUp-installieren.desktop"' "$SETUP_DIR/docs/index.html"
+check "the guide needs no browser on the Deck: no download step, the line to paste instead" \
+  bash -c "! grep -q 'WowUp-installieren.desktop' '$SETUP_DIR/docs/index.html' && grep -qF '$LINE' '$SETUP_DIR/docs/index.html'"
 
 echo
 echo "Passed: $PASS  Failed: $FAILED   (logs in $ROOT)"

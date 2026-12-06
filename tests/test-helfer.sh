@@ -222,6 +222,29 @@ reset
 PATH="$ZEN:$SYS_PATH" DISPLAY="" WAYLAND_DISPLAY="" timeout 30 bash "$SCRIPT" >/dev/null 2>&1
 check "zenity fallback: cancel ends the loop" test $? -eq 0
 
+# --- SteamOS without a browser: the guide is on the phone ----------------------------------------
+# (SteamOS's Firefox icon only offers to install Firefox; only installed browser apps count)
+printf 'NAME="SteamOS"\nID=steamos\n' >"$T/os-release-steamos"
+export FLATPAK_SYSTEM_DIR="$T/no-flatpak"
+reset
+OS_RELEASE="$T/os-release-steamos" run 2 1 7
+check "no browser (SteamOS): Anleitung points to the phone and opens nothing" \
+  bash -c "! [ -e '$LOGS/xdg-open.log' ] && grep -q 'am besten auf dem Handy' '$LOGS/kdialog.log' && grep -q '^atomtomate.github.io/deck\$' '$LOGS/kdialog.log'"
+check "no browser (SteamOS): Addons names step 5 of the guide on the phone" \
+  bash -c "grep -q 'auf dem Handy, Schritt 5' '$LOGS/kdialog.log' && ! grep -q 'im Browser geöffnet' '$LOGS/kdialog.log'"
+check "no browser (SteamOS): Addons still copies the list and starts WowUp" \
+  bash -c "grep -q 'EXPORT-DATA' '$LOGS/clip-qdbus' && grep -q started '$LOGS/wowup-start.sh.log'"
+reset
+mkdir -p "$HOME/.local/share/flatpak/app/org.mozilla.firefox"
+OS_RELEASE="$T/os-release-steamos" run 2 7
+check "SteamOS with Firefox installed: Anleitung opens it" logged xdg-open.log "https://atomtomate.github.io/deck/\$"
+rm -rf "$HOME/.local/share/flatpak"
+reset
+mkdir -p "$T/no-flatpak/app/com.google.Chrome"
+OS_RELEASE="$T/os-release-steamos" run 2 7
+check "SteamOS with Chrome installed for all users: Anleitung opens it" logged xdg-open.log "https://atomtomate.github.io/deck/\$"
+rm -rf "$T/no-flatpak"
+
 # --- env overrides really are used -----------------------------------------------------------------
 reset
 : >"$LOGS/queue"; echo 2 >>"$LOGS/queue"; echo 7 >>"$LOGS/queue"

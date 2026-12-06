@@ -8,9 +8,13 @@
 #   sudo bash server/deploy.sh --remove    take it all out again (the reports stay)
 # Options: --token <token> (default: REPORT_TOKEN in ../install-wowup.sh)
 #          --conf <nginx site file> (default: /etc/nginx/conf.d/wow-forever-hub.conf)
+#          --files <folder>  the addon copies (*.zip) and devices.txt (the device IDs allowed
+#                            to download them, one per line) to serve under /deck-report/files/;
+#                            replaces the ones served so far
 #
 # What it writes:
 #   /opt/deck-reports/receiver.py              a copy of the receiver.py next to this script
+#   /opt/deck-reports/files/                   with --files: the addon copies and devices.txt
 #   /etc/deck-reports.env                      REPORT_TOKEN, READ_PASSWORD (made once), BIND, BASE;
 #                                              root only
 #   /etc/systemd/system/deck-reports.service   runs the receiver as a throwaway system user;
@@ -27,14 +31,15 @@ log() { printf '==> %s\n' "$*"; }
 die() { printf '==> ERROR: %s\n' "$*" >&2; exit 1; }
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-TOKEN="" REMOVE=0
+TOKEN="" REMOVE=0 FILES_SRC=""
 CONF=${DECK_NGINX_CONF:-/etc/nginx/conf.d/wow-forever-hub.conf}
 while [ $# -gt 0 ]; do
   case "$1" in
     --token)  [ $# -ge 2 ] || die "--token needs a value"; TOKEN=$2; shift 2 ;;
     --conf)   [ $# -ge 2 ] || die "--conf needs a value"; CONF=$2; shift 2 ;;
+    --files)  [ $# -ge 2 ] || die "--files needs a folder"; FILES_SRC=$2; shift 2 ;;
     --remove) REMOVE=1; shift ;;
-    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
 done
@@ -126,6 +131,31 @@ else
   fi
 fi
 chmod 600 "$ENV_FILE"
+
+# ------------------------------------------------------------------ addon copies
+if [ -n "$FILES_SRC" ]; then
+  [ -d "$FILES_SRC" ] || die "--files: no such folder: $FILES_SRC"
+  [ -s "$FILES_SRC/devices.txt" ] || die "--files: $FILES_SRC/devices.txt is missing or empty"
+  ls "$FILES_SRC"/*.zip >/dev/null 2>&1 || die "--files: no .zip files in $FILES_SRC"
+  for z in "$FILES_SRC"/*.zip; do
+    [[ $(basename "$z") =~ ^[A-Za-z0-9_-]{1,80}\.zip$ ]] || die "--files: odd file name: $(basename "$z")"
+    python3 -c 'import sys, zipfile; sys.exit(zipfile.ZipFile(sys.argv[1]).testzip() is not None)' "$z" ||
+      die "--files: damaged zip: $z"
+  done
+  rm -rf "$APP_DIR/files.new"
+  install -d -m 755 "$APP_DIR/files.new"
+  install -m 644 "$FILES_SRC"/*.zip "$FILES_SRC/devices.txt" "$APP_DIR/files.new/"
+  rm -rf "$APP_DIR/files.old"
+  [ -d "$APP_DIR/files" ] && mv "$APP_DIR/files" "$APP_DIR/files.old"
+  mv "$APP_DIR/files.new" "$APP_DIR/files"
+  rm -rf "$APP_DIR/files.old"
+  log "Addon copies served: $(cd "$APP_DIR/files" && ls *.zip | tr '\n' ' ')($(grep -vc '^#' "$APP_DIR/files/devices.txt") devices)"
+fi
+if [ -d "$APP_DIR/files" ] && ! grep -qx "FILES=$APP_DIR/files" "$ENV_FILE"; then
+  sed -i '/^FILES=/d' "$ENV_FILE"
+  printf 'FILES=%s\n' "$APP_DIR/files" >>"$ENV_FILE"
+  log "Turned on the addon copies in $ENV_FILE"; RESTART=1
+fi
 
 unit=$(cat <<EOF
 # Written by server/deploy.sh in wow-forever-deck-setup; run it again rather than editing this.

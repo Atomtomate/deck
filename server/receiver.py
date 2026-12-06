@@ -3,10 +3,15 @@
 
 What it takes (the header of install-wowup.sh is the other side of this):
   POST <BASE>/    body: the report text
-                  X-WowUp-Report: <YYYYmmdd-HHMMSS>_<setup|start|status>_<ok|warn|error>.txt
+                  X-WowUp-Report: <YYYYmmdd-HHMMSS>_<setup|update|start|status>_<ok|warn|error>.txt
                   X-WowUp-Device: a random ID per device
                   Authorization: Bearer <token>      (when a token is set)
   -> 201, saved as <folder>/<device>/<name>
+
+Addon copies, only when FILES is set (the setup's ADDONS_JSON "mirror" sources):
+  GET <BASE>/files/<name>.zip   the zip from the FILES folder, only with the token and an
+                                X-WowUp-Device listed in FILES/devices.txt (one per line)
+                                -> 200, 401 (token), 403 (device) or 404
 
 What it shows, only when READ_PASSWORD is set (HTTP Basic auth, any user name):
   GET <BASE>/                   the newest reports, newest first
@@ -27,6 +32,7 @@ Environment (all optional):
   BIND             address to listen on (default 127.0.0.1)
   BASE             path prefix, e.g. /deck-report when a proxy passes that path on (default "")
   NOTIFY_URL       each new report's name is POSTed here, e.g. an ntfy.sh topic URL
+  FILES            folder with the addon copies and devices.txt (see above); unset = none
   KEEP_BYTES, MAX_BYTES, MAX_TOTAL, PER_DEVICE, RATE_PER_HOUR   limits (defaults below)
 Standard library only.
 """
@@ -38,6 +44,7 @@ import http.server
 import ipaddress
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -60,6 +67,7 @@ BIND = os.environ.get("BIND") or "127.0.0.1"
 BASE = os.environ.get("BASE", "").strip("/")
 BASE = "/" + BASE if BASE else ""
 NOTIFY_URL = os.environ.get("NOTIFY_URL", "")
+FILES = os.environ.get("FILES", "")
 
 KEEP_BYTES = env_int("KEEP_BYTES", 2_000_000)      # a report is about 30 KB; longer is cut here
 MAX_BYTES = env_int("MAX_BYTES", 5_000_000)        # up to this is read (and cut); more is refused
@@ -68,7 +76,8 @@ PER_DEVICE = env_int("PER_DEVICE", 1000)           # the newest this many are ke
 RATE_PER_HOUR = env_int("RATE_PER_HOUR", 60)       # reports (and failed logins) per address
 LIST_LIMIT = 500
 
-NAME_RE = re.compile(r"[0-9]{8}-[0-9]{6}_(setup|start|status)_(ok|warn|error)\.txt")
+NAME_RE = re.compile(r"[0-9]{8}-[0-9]{6}_(setup|update|start|status)_(ok|warn|error)\.txt")
+ZIP_RE = re.compile(r"[A-Za-z0-9_-]{1,80}\.zip")
 DEVICE_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
 SAFE_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}")   # stored names, as read back
 
@@ -159,6 +168,15 @@ def notify(device, name):
         except Exception as e:   # a notice that does not go out must not cost the report
             log("notify failed:", type(e).__name__)
     threading.Thread(target=send, daemon=True).start()
+
+
+def known_devices():
+    """The device IDs in FILES/devices.txt (read each time, so a new line needs no restart)."""
+    try:
+        with open(os.path.join(FILES, "devices.txt"), encoding="utf-8") as f:
+            return {line.strip() for line in f if line.strip() and not line.startswith("#")}
+    except OSError:
+        return set()
 
 
 def kind_of(name):
@@ -274,10 +292,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
+    def send_file(self, name):
+        """An addon copy: only with the token and a device listed in FILES/devices.txt."""
+        ip = self.client_ip()
+        if not ZIP_RE.fullmatch(name):
+            return self.reply(404, "not found\n")
+        device = self.headers.get("X-WowUp-Device", "")
+        token_ok = not TOKEN or hmac.compare_digest(self.headers.get("Authorization", "").encode(),
+                                                    f"Bearer {TOKEN}".encode())
+        device_ok = bool(DEVICE_RE.fullmatch(device)) and device in known_devices()
+        if not (token_ok and device_ok):
+            if not BAD_LOGINS.allow(ip):
+                log(429, ip, "files: too many refused")
+                return self.reply(429, "too many attempts\n")
+            log(401 if not token_ok else 403, ip, "files:", name, "device", device[:64])
+            return self.reply(401, "wrong token\n") if not token_ok else self.reply(403, "unknown device\n")
+        path = os.path.join(FILES, name)
+        if not os.path.isfile(path):
+            log(404, ip, "files:", name)
+            return self.reply(404, "not found\n")
+        size = os.path.getsize(path)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            with open(path, "rb") as f:
+                shutil.copyfileobj(f, self.wfile)
+        log(200, ip, device, "files:", name, size)
+
     def do_GET(self):
         path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
         if path == BASE + "/health":
             return self.reply(200, "ok\n")
+        if FILES and path.startswith(BASE + "/files/"):
+            return self.send_file(path[len(BASE) + len("/files/"):])
         if path == BASE and BASE:
             return self.reply(301, "", headers=[("Location", BASE + "/")])
         if not path.startswith(BASE + "/") or not READ_PASSWORD:
@@ -346,7 +396,7 @@ def main():
     server.daemon_threads = True
     log(f"listening on {BIND}:{PORT}{BASE or '/'}; store {FOLDER} ({TOTAL[0]} bytes);",
         "token set" if TOKEN else "NO TOKEN", "| reading", "on" if READ_PASSWORD else "off",
-        "| notify", "on" if NOTIFY_URL else "off")
+        "| notify", "on" if NOTIFY_URL else "off", "| files", FILES or "off")
     server.serve_forever()
 
 

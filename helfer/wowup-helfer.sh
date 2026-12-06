@@ -24,6 +24,12 @@ fi
 ADDON_DESKTOP_FILE="${ADDON_DESKTOP_FILE:-$DESKTOP_DIR/WowUp-Addonliste.txt}"
 GUIDE_URL="${GUIDE_URL:-https://atomtomate.github.io/deck/}"
 GUIDE_ADDONS_URL="${GUIDE_ADDONS_URL:-https://atomtomate.github.io/deck/#addons}"
+# A browser that really opens: on SteamOS the Firefox icon is only a stand-in that first asks to
+# install Firefox in Discover, so there only installed browser apps (Flatpak) count. Without
+# one, the guide's buttons point to the guide on the phone instead.
+OS_RELEASE="${OS_RELEASE:-/etc/os-release}"
+FLATPAK_SYSTEM_DIR="${FLATPAK_SYSTEM_DIR:-/var/lib/flatpak}"
+BROWSER_APPS="org.mozilla.firefox com.google.Chrome org.chromium.Chromium com.microsoft.Edge com.brave.Browser com.vivaldi.Vivaldi com.opera.Opera io.gitlab.librewolf-community org.kde.falkon org.gnome.Epiphany"
 SETUP_URL="${SETUP_URL:-https://github.com/Atomtomate/deck/releases/latest/download/install-wowup.sh}"
 
 TITLE="WoW-Helfer"
@@ -45,10 +51,13 @@ T_HELP="Hilfe anfordern"
 T_CLOSE="Schließen"
 T_MSG_COPIED="Die Addon-Liste ist kopiert. Gehe in WowUp so vor:
 
-⋮ → „Addons importieren/exportieren“ → „Import“ → „Einfügen“ → „Import“ → „Installieren“
+⋮ → „Addons importieren/exportieren“ → „Import“ → „Einfügen“ → „Import“ → „Installieren“"
+T_MSG_NOCOPY="Die Liste konnte nicht kopiert werden. Du findest sie in der Datei „WowUp-Addonliste.txt“ auf dem Desktop."
+T_MSG_GUIDE_OPEN="Die Anleitung mit Bildern ist im Browser geöffnet."
+T_MSG_GUIDE_PHONE_ADDONS="Bilder dazu: in der Anleitung auf dem Handy, Schritt 5."
+T_MSG_GUIDE_PHONE="Die Anleitung mit Bildern öffnest du am besten auf dem Handy:
 
-Die Anleitung mit Bildern ist im Browser geöffnet."
-T_MSG_NOCOPY="Die Liste konnte nicht kopiert werden. Du findest sie in der Datei „WowUp-Addonliste.txt“ auf dem Desktop. Die Anleitung mit Bildern ist im Browser geöffnet."
+atomtomate.github.io/deck"
 T_MSG_HELP_SENT="Die Person, die das hier eingerichtet hat, hat eine Nachricht von dir bekommen und meldet sich bei dir."
 T_MSG_HELP_QUEUED="Die Nachricht ist fertig und wird gesendet, sobald das Steam Deck Internet hat. Die Person, die das hier eingerichtet hat, meldet sich dann bei dir."
 T_MSG_HELP_NONE="Die Nachricht konnte nicht gesendet werden. Bitte schick die Datei „WowUp-Protokoll.txt“ vom Desktop an die Person, die das hier eingerichtet hat."
@@ -58,6 +67,19 @@ HAVE_KDIALOG=0
 command -v kdialog >/dev/null 2>&1 && HAVE_KDIALOG=1
 HAVE_ZENITY=0
 command -v zenity >/dev/null 2>&1 && HAVE_ZENITY=1
+
+# have_browser: 0 if a web browser really opens on this device (see BROWSER_APPS above)
+have_browser() {
+  local a
+  command -v xdg-open >/dev/null 2>&1 || return 1
+  for a in $BROWSER_APPS; do
+    if [ -d "$HOME/.local/share/flatpak/app/$a" ] || [ -d "$FLATPAK_SYSTEM_DIR/app/$a" ]; then
+      return 0
+    fi
+  done
+  grep -qs '^ID="\{0,1\}steamos' "$OS_RELEASE" && return 1
+  return 0
+}
 
 # Starts a program on its own, so this window can close while it keeps running
 detach() {
@@ -128,11 +150,17 @@ copy_to_clipboard() {  # copy_to_clipboard <file>
 do_addons() {
   local src="$ADDON_FILE"
   [ -s "$src" ] || src="$ADDON_DESKTOP_FILE"
-  local copied=0
+  local copied=0 text guide="$T_MSG_GUIDE_PHONE_ADDONS"
   copy_to_clipboard "$src" && copied=1
   detach "$LAUNCHER"
-  detach xdg-open "$GUIDE_ADDONS_URL"
-  if [ "$copied" = 1 ]; then msg "$T_MSG_COPIED"; else msg "$T_MSG_NOCOPY"; fi
+  if have_browser; then
+    detach xdg-open "$GUIDE_ADDONS_URL"
+    guide="$T_MSG_GUIDE_OPEN"
+  fi
+  if [ "$copied" = 1 ]; then text="$T_MSG_COPIED"; else text="$T_MSG_NOCOPY"; fi
+  msg "$text
+
+$guide"
 }
 
 do_help() {
@@ -176,7 +204,7 @@ main() {
     choice="$(menu)" || break
     case "$choice" in
       1) do_addons ;;
-      2) detach xdg-open "$GUIDE_URL" ;;
+      2) if have_browser; then detach xdg-open "$GUIDE_URL"; else msg "$T_MSG_GUIDE_PHONE"; fi ;;
       3) detach "$LAUNCHER" ;;
       4) detach "$SPOKEN_LAUNCHER" ;;
       5) detach "$SETUP_SHELL" -c "$SETUP_CMD" ;;

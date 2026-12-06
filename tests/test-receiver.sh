@@ -82,6 +82,29 @@ check "and to /deck-report/ (201)" is "$(post $C/deck-report/ "$ROOT/report.txt"
 check "but not to / (404)" is "$(post $C/ "$ROOT/report.txt" $NAME $DEV -H 'Authorization: Bearer t0k')" 404
 check "/deck-report redirects to /deck-report/ for reading" bash -c "curl -s -D - -o /dev/null $C/deck-report | grep -qi '^Location: /deck-report/'"
 check "the list links work under the prefix" bash -c "href=\$(curl -s -u x:geheim $C/deck-report/ | grep -o 'href=\"[^\"]*$NAME\"' | cut -d'\"' -f2) && curl -s -u x:geheim \"$C/deck-report/\$href\" | grep -q 'Ergebnis: OK'"
+check "the self-update's report names are the Deck's own (kept as they are)" \
+  bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'X-WowUp-Report: 20261206-120000_update_ok.txt' -H 'X-WowUp-Device: $DEV' -H 'Authorization: Bearer t0k' --data-binary @'$ROOT/report.txt' $C/deck-report)\" = 201 ] && test -f '$IN/$DEV/20261206-120000_update_ok.txt'"
+check "without FILES there are no addon copies" bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer t0k' -H 'X-WowUp-Device: $DEV' $C/deck-report/files/x.zip)\" != 200 ]"
+
+echo "== D: addon copies (FILES), for known devices only"
+D=http://127.0.0.1:8774/deck-report FILESDIR="$ROOT/files"
+mkdir -p "$FILESDIR"
+printf '# who may download the copies\n%s\n' "$DEV" >"$FILESDIR/devices.txt"
+python3 -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], "w"); z.writestr("X/X.toc", "## Interface: 16001\n"); z.close()' "$FILESDIR/x.zip"
+start 8774 "$ROOT/d" REPORT_TOKEN=t0k FILES="$FILESDIR" BASE=/deck-report RATE_PER_HOUR=50
+get() { curl -s -o "$ROOT/got.zip" -w '%{http_code}' --path-as-is "$@"; }
+check "a known device with the token gets the copy (200)" is "$(get -H 'Authorization: Bearer t0k' -H "X-WowUp-Device: $DEV" $D/files/x.zip)" 200
+check "  byte for byte" cmp "$ROOT/got.zip" "$FILESDIR/x.zip"
+check "without the token: 401" is "$(get -H "X-WowUp-Device: $DEV" $D/files/x.zip)" 401
+check "an unknown device: 403" is "$(get -H 'Authorization: Bearer t0k' -H 'X-WowUp-Device: 0000-other' $D/files/x.zip)" 403
+check "no device: 403" is "$(get -H 'Authorization: Bearer t0k' $D/files/x.zip)" 403
+check "the comment line is no device: 403" is "$(get -H 'Authorization: Bearer t0k' -H 'X-WowUp-Device: # who may download the copies' $D/files/x.zip)" 403
+check "a copy that is not there: 404" is "$(get -H 'Authorization: Bearer t0k' -H "X-WowUp-Device: $DEV" $D/files/nope.zip)" 404
+check "devices.txt itself is not handed out (404)" is "$(get -H 'Authorization: Bearer t0k' -H "X-WowUp-Device: $DEV" $D/files/devices.txt)" 404
+check "no way out of the folder (404)" is "$(get -H 'Authorization: Bearer t0k' -H "X-WowUp-Device: $DEV" "$D/files/..%2f..%2freport.txt")" 404
+printf '%s\n' 1111-new-deck >>"$FILESDIR/devices.txt"
+check "a device added to devices.txt can download at once, without a restart" is "$(get -H 'Authorization: Bearer t0k' -H 'X-WowUp-Device: 1111-new-deck' $D/files/x.zip)" 200
+check "the log names the refused device" grep -q "403 127.0.0.1 files: x.zip device 0000-other" "$ROOT/log-8774.txt"
 
 echo
 echo "Passed: $PASS  Failed: $FAILED"

@@ -154,6 +154,25 @@ check "  the old token no longer works" test "$(curl -s -o /dev/null -w '%{http_
 check "  the password stayed" grep -qx "READ_PASSWORD=$PW" "$DECK_ENV_FILE"
 check "a short token is refused" bash -c "! bash '$DEPLOY' --token short"
 
+echo "== addon copies (--files)"
+mkdir -p "$T/files"
+python3 -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], "w"); z.writestr("Baganator/Baganator.toc", "## Interface: 16001\n"); z.close()' "$T/files/baganator.zip"
+printf 'deck-1\n' >"$T/files/devices.txt"
+: >"$T/calls.log"
+deploy "$T/run3f.log" --token other-token-0123456789 --files "$T/files"; rc=$?
+check "deploy with --files finishes (exit $rc)" test "$rc" -eq 0
+check "  copies installed, readable by the throwaway user" \
+  bash -c "cmp '$T/files/baganator.zip' '$DECK_APP_DIR/files/baganator.zip' && [ \"\$(stat -c %a '$DECK_APP_DIR/files/baganator.zip')\" = 644 ] && [ \"\$(stat -c %a '$DECK_APP_DIR/files')\" = 755 ]"
+check "  turned on in the settings, receiver restarted" bash -c "grep -qx 'FILES=$DECK_APP_DIR/files' '$DECK_ENV_FILE' && grep -q 'restart deck-reports' '$T/calls.log'"
+check "  the known device gets the copy" test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer other-token-0123456789' -H 'X-WowUp-Device: deck-1' http://127.0.0.1:8790/deck-report/files/baganator.zip)" = 200
+check "  another device does not" test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer other-token-0123456789' -H 'X-WowUp-Device: deck-2' http://127.0.0.1:8790/deck-report/files/baganator.zip)" = 403
+cp "$DECK_ENV_FILE" "$T/after3f.env"; : >"$T/calls.log"
+deploy "$T/run3g.log" --token other-token-0123456789; rc=$?
+check "a later run without --files keeps the copies, no restart (exit $rc)" \
+  bash -c "[ $rc -eq 0 ] && cmp '$DECK_ENV_FILE' '$T/after3f.env' && test -f '$DECK_APP_DIR/files/baganator.zip' && ! grep -q 'restart deck-reports' '$T/calls.log'"
+rm "$T/files/devices.txt"
+check "--files without devices.txt is refused" bash -c "! bash '$DEPLOY' --token other-token-0123456789 --files '$T/files'"
+
 echo "== a taken port"
 stop_receiver; rm -f "$UNIT"
 python3 -m http.server 8790 --bind 127.0.0.1 >/dev/null 2>&1 & other=$!; sleep 0.5

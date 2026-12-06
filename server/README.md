@@ -32,6 +32,23 @@ changes nothing that is in place; with a new `receiver.py` it restarts only the 
 
 `sudo bash server/deploy.sh --remove` takes it all out again; the reports stay.
 
+## Addon copies
+
+The setup takes Baganator, Syndicator and MinimapButtonButton from here (they have no public
+download), and any other addon whose own source fails. Put the zips (named as in the setup's
+`ADDONS_JSON`) and a `devices.txt` with the allowed device IDs, one per line, into a folder on
+the server, then:
+
+```bash
+sudo bash /tmp/deck/server/deploy.sh --files ~/deck-files
+```
+
+That replaces the copies served so far and turns the route on (`FILES=` in
+`/etc/deck-reports.env`). `GET /deck-report/files/<name>.zip` then answers only with the report
+token and an `X-WowUp-Device` listed in `devices.txt` (else 401 or 403). A Deck's ID is the
+folder name its reports are filed under. A new line in `devices.txt` works at once; later runs
+without `--files` keep the copies.
+
 ## Read the reports
 
 `https://<hub site>/deck-report/`: any user name; the password is `READ_PASSWORD` in

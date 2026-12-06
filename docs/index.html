@@ -73,6 +73,9 @@
     h2{font-size:26px}
   }
   @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+  details{margin-top:14px}
+  summary{cursor:pointer;font-weight:600;padding:6px 0}
+  details[open] summary{margin-bottom:12px}
 </style>
 </head>
 <body>
@@ -215,8 +218,11 @@
 </section>
 
 <section class="step" id="addons" aria-labelledby="h-addons">
-  <div class="head"><span class="num" aria-hidden="true">5</span><h2 id="h-addons">Addons übernehmen</h2></div>
-  <p>Die Liste ist schon kopiert. Nur noch klicken:</p>
+  <div class="head"><span class="num" aria-hidden="true">5</span><h2 id="h-addons">Addons: schon installiert</h2></div>
+  <p>Die Einrichtung installiert die Addons selbst und hält sie von da an aktuell. Hier ist nichts zu tun.</p>
+  <details>
+  <summary>Nur falls das letzte Fenster der Einrichtung sagt, dass Addons fehlen</summary>
+  <p>Dann ist die Addon-Liste schon kopiert. In WowUp nur noch klicken:</p>
   <figure>
     <a href="img/menue.png"><img src="img/menue.png" alt="WowUp mit dem Menü ⋮ oben rechts und dem Eintrag ‚Addons importieren/exportieren‘" loading="lazy" width="840" height="290"></a>
     <figcaption>① ⋮ oben rechts → ② „Addons importieren/exportieren“</figcaption>
@@ -230,6 +236,7 @@
     <figcaption>„Installieren“ – die Addons laden jetzt.</figcaption>
   </figure>
   <p class="small">Erscheint bei „Einfügen“ nichts? Auf dem Desktop „WoW-Helfer“ öffnen → „Addons in WowUp übernehmen“.</p>
+  </details>
 </section>
 
 <section class="step" id="fertig" aria-labelledby="h-fertig">
@@ -245,7 +252,8 @@
 <footer id="hilfe">
   <h2>Hilfe</h2>
   <p>Auf dem Desktop liegt der „WoW-Helfer“: Addons übernehmen, alles reparieren, Hilfe anfordern.</p>
-  <p class="muted">Hinweis: Nach jeder Einrichtung, bei Startproblemen, solange die Stimmen laden und bei „Hilfe anfordern“ geht automatisch ein technischer Bericht an die Person, die das hier eingerichtet hat, damit Probleme aus der Ferne behoben werden können.</p>
+  <p class="muted">Die Einrichtung hält sich und die Addons von selbst aktuell, ohne etwas zu fragen.</p>
+  <p class="muted">Hinweis: Nach jeder Einrichtung und jeder automatischen Aktualisierung, bei Startproblemen, solange die Stimmen laden und bei „Hilfe anfordern“ geht automatisch ein technischer Bericht an die Person, die das hier eingerichtet hat, damit Probleme aus der Ferne behoben werden können.</p>
 </footer>
 
 </div>

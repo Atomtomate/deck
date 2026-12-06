@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
-# WowUp setup for the Steam Deck (SteamOS desktop mode). Started by the launcher, it shows its
-# steps in a progress window (kdialog); started in a terminal, it prints them there.
+# WowUp setup for the Steam Deck (SteamOS desktop mode). Started by docs/go (a line the player
+# pastes into Konsole), by the launcher or by the WoW-Helfer, it shows its steps in a progress
+# window (kdialog); started in a terminal without WOWUP_GUI=1, it prints them there.
 #
 # Runs from start to end without asking for anything:
 #   1. finds World of Warcraft (Proton/Wine prefixes in the home folder or on the SD card)
@@ -13,11 +14,15 @@
 #   4. German voices: sets up the Spoken Manager (German, automatic updates, starts hidden at
 #      every desktop login) and puts empty folders for the German voice packs into WoW:
 #      Forever's AddOns folder; the Manager then installs Spoken and those packs by itself.
-#      Also unpacks the bundled addons that WowUp cannot install (BUNDLE_JSON below).
+#      Installs the addons (ADDONS_JSON below) into every WoW: Forever it found: each from its
+#      author's newest release (GitHub, WowInterface), else from a copy on the helper's server.
+#      An addon that someone else installed or updated (WowUp, the player) is left alone.
+#      Also unpacks the bundled addons (BUNDLE_JSON below).
 #   5. adds WowUp, the Spoken Manager and the WoW-Helfer (a window with big buttons:
 #      take over the addons, picture guide, repair, ask for help) to the desktop and the app menu
-#   6. starts both, checks that WowUp really started and read its settings, puts the addon list
-#      on the clipboard for WowUp's Import feature and shows the remaining steps in a window
+#   6. starts both, checks that WowUp really started and read its settings and shows the
+#      remaining steps in a window. Only if an addon is still missing, the addon list goes on
+#      the clipboard for WowUp's Import feature (ADDON_IMPORT_JSON below).
 #
 # Design rule: only four things may stop the setup: no WoW: Forever found, WowUp's download
 # failed, WowUp's settings could not be written, or WowUp crashes when started. Problems with
@@ -26,8 +31,21 @@
 # clipboard, start check, lock, tidying up an earlier attempt) is best effort and can never
 # make the setup fail.
 #
-# An earlier attempt is fine: existing WowUp settings are kept (with a backup), a running WowUp
-# is closed first, and old WowUp shortcuts are moved aside so only one "WowUp" is left.
+# An earlier attempt is fine: existing WowUp settings are kept (with a backup), and old WowUp
+# shortcuts are moved aside so only one "WowUp" is left. Running it again redoes nothing that
+# is already right: WowUp and the Spoken Manager are closed only if their settings really need
+# a change (they would overwrite them), AppImages and addons are downloaded only when a newer
+# version exists, and an app that is already open is not started a second time.
+#
+# Self-update: the setup leaves ~/.local/share/wowup-setup/self-update.sh behind. It runs at
+# every desktop login and every start of WowUp or the Spoken Manager, and acts at most every
+# 6 hours: it downloads the newest release's install-wowup.sh (SETUP_URL) and, if that differs
+# from the version that last ran here completely, runs it once without any window
+# (WOWUP_AUTO_UPDATE=1). Otherwise the installed version runs that way once a week (once a day
+# while an addon is missing or something had to wait), so the addons get their updates. Such a
+# run never closes a running WowUp or Spoken Manager (that part waits for the next run), never
+# asks anything and sends its report home like any run. A release that fails three times is
+# not tried again. Its log: ~/.local/share/wowup-setup/update.log.
 #
 # Everything the player sees is in German. Every run, successful or not, ends with
 # WowUp-Protokoll.txt on the desktop: the full log plus the details needed to find a problem
@@ -52,13 +70,19 @@
 #   WOWUP_NO_START=1    do not start WowUp at the end (also skips the start check)
 #   WOWUP_NO_POPUPS=1   show messages in the terminal only
 #   WOWUP_REPORT_URL    send reports here instead of REPORT_URL
+#   WOWUP_AUTO_UPDATE=1 the self-update's mode: no windows, no start, never closes a running app
+#   WOWUP_SETUP_URL     where the self-update looks for new releases (instead of SETUP_URL)
+#   WOWUP_GITHUB_API, WOWUP_WOWI_API, WOWUP_ADDON_MIRROR (empty: no copies), WOWUP_RETRY_SLEEP
+#                       where the addons come from (see ADDONS_JSON)
 #   WOWUP_STEAM_ROOT, WOWUP_UNINSTALL_WAIT, WOWUP_STEAM_CLOSE_WAIT, WOWUP_STEAM_PROC
+#   WOWUP_OS_RELEASE, WOWUP_FLATPAK_SYSTEM_DIR   whether a browser opens (see BROWSER_APPS)
 #                       freeing space (see the settings below)
 
 set -uo pipefail
 
 # =============================================================================
-# Addon list for WowUp's Import feature (Meine Addons > ⋮ > Addons importieren/exportieren).
+# Addon list for WowUp's Import feature (Meine Addons > ⋮ > Addons importieren/exportieren): the
+# fallback for addons the setup could not install itself (ADDONS_JSON below).
 # This is WowUp export data. Wago addons are listed by their Wago addon ID, e.g.
 #   {"name": "Questie", "provider_name": "Wago", "id": "<Wago addon ID>"}
 # Leave "addons" empty to skip the addon step. Leave Spoken out: the Spoken Manager handles it.
@@ -93,6 +117,39 @@ JSON
 )
 
 # =============================================================================
+# Addons the setup installs itself: the same set as above (notes/addons.md), into every WoW:
+# Forever it finds. Per addon: its folders (the first one's .toc must name WoW: Forever's
+# interface number, 16001) and its sources, tried in this order until one works:
+#   {"github": "owner/repo"}   the newest GitHub release: the zip its release.json lists for the
+#                              "forever" flavor, else the zip matching "asset" (a regex), else
+#                              the only *-forever.zip or *-camelot.zip, else the only zip
+#   {"wowi": <id>}             WowInterface's file <id> (its md5 checksum is checked)
+#   {"mirror": "<name>.zip"}   a copy on the helper's server (ADDON_MIRROR; server/README.md),
+#                              which gives it only to known devices. A copy only fills a gap:
+#                              it never replaces an installed addon.
+# An addon is updated only while it is still the version this setup installed: once WowUp or
+# the player updated or replaced it, it is left alone. One the setup installed that has gone
+# missing is installed again. STATE_DIR/addons-installed.json records what it installed.
+# Baganator, Syndicator and MinimapButtonButton are only on CurseForge and Wago (All Rights
+# Reserved), so they come from the copy only.
+# =============================================================================
+ADDONS_JSON=$(cat <<'JSON'
+[
+  {"name": "Questie", "folders": ["Questie", "QuestieDB"], "sources": [{"github": "Questie/Questie"}, {"mirror": "questie.zip"}]},
+  {"name": "Pawn", "folders": ["Pawn"], "sources": [{"github": "VgerMods/Pawn", "asset": "-Forever\\.zip$"}, {"wowi": 7296}, {"mirror": "pawn.zip"}]},
+  {"name": "Baganator", "folders": ["Baganator"], "sources": [{"mirror": "baganator.zip"}]},
+  {"name": "Syndicator", "folders": ["Syndicator"], "sources": [{"mirror": "syndicator.zip"}]},
+  {"name": "TomTom", "folders": ["TomTom"], "sources": [{"wowi": 7032}, {"mirror": "tomtom.zip"}]},
+  {"name": "GTFO", "folders": ["GTFO"], "sources": [{"wowi": 17996}, {"mirror": "gtfo.zip"}]},
+  {"name": "Dialogue UI", "folders": ["DialogueUI"], "sources": [{"github": "Peterodox/YUI-Dialogue"}, {"mirror": "dialogueui.zip"}]},
+  {"name": "What's Training?", "folders": ["WhatsTraining"], "sources": [{"github": "fusionpit/WhatsTraining"}, {"wowi": 25031}, {"mirror": "whatstraining.zip"}]},
+  {"name": "Dejunk", "folders": ["Dejunk"], "sources": [{"github": "moody/Dejunk"}, {"wowi": 25313}, {"mirror": "dejunk.zip"}]},
+  {"name": "MinimapButtonButton", "folders": ["MinimapButtonButton"], "sources": [{"mirror": "minimapbuttonbutton.zip"}]}
+]
+JSON
+)
+
+# =============================================================================
 # Bundled addons: the ones WowUp cannot install (the group's own addon, CurseForge-only
 # addons). Each entry is a zip file at a fixed https URL whose top folders are addon folders
 # (each with a .toc file directly inside), the way addon release zips are built:
@@ -111,7 +168,7 @@ JSON
 # =============================================================================
 # Settings
 # =============================================================================
-SETUP_VERSION="2026-12-06"   # shown in WowUp-Protokoll.txt, to tell which version ran
+SETUP_VERSION="2026-12-06 (deck-v5)"   # shown in WowUp-Protokoll.txt, to tell which version ran
 WOWUP_REPO="WowUp/WowUp"
 WOWUP_PINNED_VERSION=""   # e.g. "2.25.5" to install exactly that release; empty = newest release
 WOWUP_LANGUAGE="de"
@@ -138,9 +195,20 @@ REPORT_URL="https://78.46.228.140.sslip.io/deck-report"   # server/receiver.py b
 REPORT_TOKEN="BWnN04RttwtrKMxJqg8TxRbwORBTC-cy"   # readable here, so it only keeps out random noise
 REPORT_URL="${WOWUP_REPORT_URL:-$REPORT_URL}"
 REPORT_TOKEN="${WOWUP_REPORT_TOKEN:-$REPORT_TOKEN}"
+# Copies of the addons (ADDONS_JSON "mirror"): the same server, for known devices only
+ADDON_MIRROR="${WOWUP_ADDON_MIRROR-${REPORT_URL:+${REPORT_URL%/}/files}}"
+# Self-update (see the top of this file): where the newest release's setup is
+SETUP_URL="${WOWUP_SETUP_URL:-https://github.com/Atomtomate/deck/releases/latest/download/install-wowup.sh}"
+AUTO="${WOWUP_AUTO_UPDATE:-0}"
 
 # The picture guide (docs/index.html in this repository, on GitHub Pages); its sections have ids
 GUIDE_URL="https://atomtomate.github.io/deck/"
+# A browser that really opens: on SteamOS the Firefox icon is only a stand-in that first asks to
+# install Firefox in Discover, so there only installed browser apps (Flatpak) count. Without
+# one, the guide's buttons point to the guide on the phone instead.
+OS_RELEASE="${WOWUP_OS_RELEASE:-/etc/os-release}"
+FLATPAK_SYSTEM_DIR="${WOWUP_FLATPAK_SYSTEM_DIR:-/var/lib/flatpak}"
+BROWSER_APPS="org.mozilla.firefox com.google.Chrome org.chromium.Chromium com.microsoft.Edge com.brave.Browser com.vivaldi.Vivaldi com.opera.Opera io.gitlab.librewolf-community org.kde.falkon org.gnome.Epiphany"
 
 INSTALL_DIR="$HOME/Applications"
 APPIMAGE="$INSTALL_DIR/WowUp.AppImage"
@@ -175,6 +243,11 @@ HELFER="$INSTALL_DIR/wowup-helfer.sh"
 HELFER_MENU_ENTRY="$APPS_DIR/wowup-helfer.desktop"
 AUTOSTART_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
 SPOKEN_AUTOSTART="$AUTOSTART_DIR/wowup-setup-spoken-manager.desktop"
+UPDATER="$STATE_DIR/self-update.sh"
+UPDATE_AUTOSTART="$AUTOSTART_DIR/wowup-setup-update.desktop"
+INSTALLED_SETUP="$STATE_DIR/installed-setup.sh"   # the version that last ran here completely
+ADDON_STATE="$STATE_DIR/addons-installed.json"
+AUTO_MARKER="$STATE_DIR/auto-running"
 
 # =============================================================================
 # Messages for the player (German)
@@ -191,6 +264,13 @@ T_CLOSING="WowUp ist gerade geöffnet und wird kurz geschlossen."
 T_SPOKEN_CLOSING="Der Spoken Manager ist gerade geöffnet und wird kurz geschlossen."
 T_STEP4="Schritt 4 von 6: Deutsche Stimmen und weitere Addons werden eingerichtet …"
 T_BUNDLE_OK="Addon installiert:"
+T_ADDONS_INSTALLING="Addons werden installiert (das kann ein paar Minuten dauern) …"
+T_ADDON_SAME="schon auf dem neuesten Stand"
+T_WOWUP_KNOWN="WowUp ist schon richtig eingerichtet."
+T_SPOKEN_KNOWN="Der Spoken Manager ist schon richtig eingerichtet."
+T_RUNNING_LATER="(%s ist gerade geöffnet; das wird bei der nächsten Aktualisierung erledigt)"
+T_ALREADY_RUNNING="%s läuft schon."
+T_WAIT_AUTO="Die automatische Aktualisierung läuft gerade. Die Einrichtung startet, sobald sie fertig ist …"
 T_STEP5="Schritt 5 von 6: Verknüpfungen werden angelegt …"
 T_OLD_SHORTCUT="Alte Verknüpfung beiseitegelegt:"
 T_STEP6="Schritt 6 von 6: WowUp und der Spoken Manager werden gestartet …"
@@ -236,6 +316,8 @@ T_WARN_SPOKEN_START="Achtung: Der Spoken Manager für die deutschen Stimmen star
 T_WARN_SPOKEN_SPACE="Achtung: Für die deutschen Stimmen ist auf dem Laufwerk mit World of Warcraft zu wenig Platz frei (gebraucht werden etwa 3 GB). Bitte mach Platz frei, zum Beispiel, indem du ein Spiel löschst, das du nicht mehr spielst. Danach lädt der Spoken Manager die Stimmen von selbst, sobald du das nächste Mal in den Desktop-Modus wechselst."
 T_WARN_HELFER="Achtung: Der WoW-Helfer konnte nicht eingerichtet werden. WowUp funktioniert trotzdem."
 T_WARN_BUNDLE="Achtung: Dieses Addon konnte nicht installiert werden (bitte starte die Einrichtung später noch einmal):"
+T_WARN_ADDONS="Achtung: Diese Addons fehlen noch (die Einrichtung versucht es später von selbst noch einmal):"
+T_WARN_UPDATER="Achtung: Die automatische Aktualisierung konnte nicht eingerichtet werden. Alles andere funktioniert."
 T_WARN_REPORT="\n\nDie Person, von der du diese Einrichtung bekommen hast, bekommt darüber automatisch einen Bericht."
 T_WARN_REPORT_LOCAL="\n\nBitte schick die Datei „WowUp-Protokoll.txt“ vom Desktop an die Person, von der du diese Einrichtung bekommen hast."
 
@@ -243,8 +325,10 @@ T_DONE="WowUp ist installiert und mit World of Warcraft verbunden."
 T_FIRST_RUN="\n\nIn WowUp: „Bestätigen“ klicken, dann im Wago-Fenster den blauen Knopf „Accept“."
 T_IMPORT="\n\nAddons übernehmen (die Liste ist schon kopiert):\n⋮ oben rechts → „Addons importieren/exportieren“ → „Import“ → „Einfügen“ → „Import“ → „Installieren“."
 T_IMPORT_FALLBACK="\n\nKlappt „Einfügen“ nicht: auf dem Desktop den „WoW-Helfer“ öffnen → „Addons in WowUp übernehmen“."
+T_ADDONS_DONE="\n\nDie Addons sind installiert und laden mit dem Spiel. Sie bleiben von selbst aktuell."
 T_SPOKEN="\n\nDie deutschen Stimmen laden jetzt von selbst (etwa eine Stunde). Bitte so lange im Desktop-Modus bleiben."
 T_GUIDE_BUTTON="Anleitung mit Bildern"
+T_GUIDE_PHONE="\n\nBilder dazu: in der Anleitung auf dem Handy, ab Schritt 4."
 
 # =============================================================================
 # Helpers
@@ -276,6 +360,19 @@ popup() {
   return 0
 }
 
+# have_browser: 0 if a web browser really opens on this device (see BROWSER_APPS above)
+have_browser() {
+  local a
+  command -v xdg-open >/dev/null 2>&1 || return 1
+  for a in $BROWSER_APPS; do
+    if [ -d "$HOME/.local/share/flatpak/app/$a" ] || [ -d "$FLATPAK_SYSTEM_DIR/app/$a" ]; then
+      return 0
+    fi
+  done
+  grep -qs '^ID="\{0,1\}steamos' "$OS_RELEASE" && return 1
+  return 0
+}
+
 # open_guide [section id]: the picture guide in the browser, without waiting for it
 open_guide() {
   command -v xdg-open >/dev/null 2>&1 || return 0
@@ -283,9 +380,13 @@ open_guide() {
 }
 
 # popup_guide <text> <section id>: like "popup info", with a second button that opens the
-# picture guide at that section
+# picture guide at that section (without a browser: a line pointing to the guide on the phone)
 popup_guide() {
   local text
+  if ! have_browser; then
+    popup info "$1$T_GUIDE_PHONE"
+    return 0
+  fi
   text="$(printf '%b' "$1")"
   [ "${WOWUP_NO_POPUPS:-0}" = 1 ] && return 0
   [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || return 0
@@ -613,10 +714,10 @@ stop_spoken() { stop_matching "$spoken_running_pattern" "$T_SPOKEN_CLOSING"; }
 # fetch_appimage <wowup|spoken>: makes sure the newest AppImage is installed, checked against the
 # release's checksum. On failure it returns 1 with FETCH_CODE set to the error code.
 fetch_appimage() {
-  local kind="$1" base api pattern target sfx up_to_date label version="" file="" url="" hkind="" hash=""
+  local kind="$1" base api pattern target sfx up_to_date label running version="" file="" url="" hkind="" hash=""
   FETCH_CODE=""
   if [ "$kind" = wowup ]; then
-    label="WowUp" sfx="" target="$APPIMAGE" up_to_date="$T_UP_TO_DATE"
+    label="WowUp" sfx="" target="$APPIMAGE" up_to_date="$T_UP_TO_DATE" running="$wowup_running_pattern"
     pattern='WowUp-[0-9][A-Za-z0-9._-]*\.AppImage'
     if [ -n "$WOWUP_PINNED_VERSION" ]; then
       base="https://github.com/$WOWUP_REPO/releases/download/v$WOWUP_PINNED_VERSION"
@@ -627,6 +728,7 @@ fetch_appimage() {
     fi
   else
     label="Spoken Manager" sfx="-SPOKEN" target="$SPOKEN_APPIMAGE" up_to_date="$T_SPOKEN_UP_TO_DATE"
+    running="$spoken_running_pattern"
     pattern='Spoken-Manager-[0-9][A-Za-z0-9._-]*-linux\.AppImage'
     base="$SPOKEN_FEED" api="$SPOKEN_API"
   fi
@@ -646,10 +748,13 @@ fetch_appimage() {
   info "$label $version ($file)"
   if [ -f "$target" ] && python3 "$PY" check "$hkind" "$hash" "$target"; then
     info "$up_to_date"
+  elif [ "$AUTO" = 1 ] && [ -f "$target" ] && pgrep -f "$running" >/dev/null 2>&1; then
+    info "$(printf "$T_RUNNING_LATER" "$label")"   # (both also update themselves)
+    DEFERRED=1
   else
     retry fetch_big "$url" "$WORK/$kind.AppImage" || { FETCH_CODE="DL-APP$sfx"; return 1; }
     python3 "$PY" check "$hkind" "$hash" "$WORK/$kind.AppImage" || { FETCH_CODE="CHECKSUM$sfx"; return 1; }
-    "stop_$kind"
+    [ "$AUTO" = 1 ] || "stop_$kind"
     mv -f "$WORK/$kind.AppImage" "$target" || { FETCH_CODE="MOVE$sfx"; return 1; }
   fi
   chmod +x "$target" || { FETCH_CODE="CHMOD$sfx"; return 1; }
@@ -791,18 +896,18 @@ def cmd_scan(list_file):
         print(f"{ct}\t{NAMES[ct]}\t{exe}")
 
 
-def cmd_configure(config_dir, clients_file, language):
+def cmd_configure(config_dir, clients_file, language, mode="write"):
+    """Puts the WoW clients into WowUp's settings and sets the options below. Writes (after a
+    backup) only if something changes. mode "check" changes nothing: exit 0 = all set, 3 = not."""
     clients = []
     with open(clients_file, encoding="utf-8", errors="surrogateescape") as f:
         for line in f:
             ct, _, exe = line.rstrip("\n").split("\t", 2)
             clients.append((int(ct), exe))
 
-    os.makedirs(config_dir, exist_ok=True)
     pref_path = os.path.join(config_dir, "preferences.json")
-    prefs = {}
+    prefs, before = {}, None
     if os.path.exists(pref_path):
-        shutil.copy2(pref_path, pref_path + ".backup-" + time.strftime("%Y%m%d-%H%M%S"))
         try:
             with open(pref_path, encoding="utf-8") as f:
                 prefs = json.load(f)
@@ -810,6 +915,7 @@ def cmd_configure(config_dir, clients_file, language):
             prefs = {}
         if not isinstance(prefs, dict):
             prefs = {}
+        before = json.dumps(prefs, sort_keys=True)
 
     installs = prefs.get("wow_installations")
     if not isinstance(installs, list):
@@ -877,12 +983,20 @@ def cmd_configure(config_dir, clients_file, language):
         if (isinstance(provider, dict) and str(provider.get("providerName")).lower() == "wago"
                 and provider.get("enabled") is False):
             provider["enabled"] = True
-            print("    (Wago war ausgeschaltet und ist jetzt wieder eingeschaltet)")
+            if mode != "check":
+                print("    (Wago war ausgeschaltet und ist jetzt wieder eingeschaltet)")
 
-    tmp = pref_path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(prefs, f, indent="\t", ensure_ascii=False)
-    os.replace(tmp, pref_path)
+    changed = before is None or json.dumps(prefs, sort_keys=True) != before
+    if mode == "check" and changed:
+        sys.exit(3)
+    if changed:
+        os.makedirs(config_dir, exist_ok=True)
+        if before is not None:
+            shutil.copy2(pref_path, pref_path + ".backup-" + time.strftime("%Y%m%d-%H%M%S"))
+        tmp = pref_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(prefs, f, indent="\t", ensure_ascii=False)
+        os.replace(tmp, pref_path)
 
     for i in installs:
         mark = "*" if i.get("selected") else " "
@@ -1059,21 +1173,17 @@ def spoken_game_id(root):
     return hashlib.sha1(root.encode("utf-8", "surrogateescape")).hexdigest()[:12]
 
 
-def cmd_spoken_config(config_dir, client_dir, addons_dir, info_path, packs):
+def cmd_spoken_config(config_dir, client_dir, addons_dir, info_path, packs, check=False):
     """Writes the Manager's settings, makes sure it finds this WoW: Forever, and puts empty
     folders for the German packs into AddOns: the Manager installs packs whose folder it finds
-    (and Spoken with them) by itself when automatic content updates are on."""
-    os.makedirs(config_dir, exist_ok=True)
+    (and Spoken with them) by itself when automatic content updates are on. Writes only what
+    changes. check=True changes nothing: exit 0 = all set, 3 = something to do."""
     settings_path = os.path.join(config_dir, "settings.json")
-    settings = read_json(settings_path)
-    if settings is None:
-        settings = {}
-    elif os.path.exists(settings_path):
-        shutil.copy2(settings_path, settings_path + ".backup-" + time.strftime("%Y%m%d-%H%M%S"))
+    old_settings = read_json(settings_path)
+    settings = dict(old_settings or {})
     settings.update(SPOKEN_SETTINGS)
     for key, value in SPOKEN_DEFAULTS.items():
         settings.setdefault(key, value)
-    write_json(settings_path, settings)
 
     # The Manager searches Wine/Proton prefixes in the home folder only. A game elsewhere (SD
     # card) goes into its list of added folders. Not for games in the home folder: the same
@@ -1081,30 +1191,42 @@ def cmd_spoken_config(config_dir, client_dir, addons_dir, info_path, packs):
     root = os.path.realpath(client_dir)
     home = os.path.realpath(os.path.expanduser("~"))
     state_path = os.path.join(config_dir, "state.json")
-    state = read_json(state_path)
+    old_state = read_json(state_path)
+    state, added = old_state, False
     outside_home = not (root + os.sep).startswith(home + os.sep)
-    hidden = state is not None and spoken_game_id(root) in (state.get("hiddenGames") or [])
+    hidden = old_state is not None and spoken_game_id(root) in (old_state.get("hiddenGames") or [])
     if outside_home or hidden:
-        if state is None:
+        if old_state is None:
             state = {"version": 1, "manualGames": [], "hiddenGames": [], "installs": {}}
+        else:
+            state = json.loads(json.dumps(old_state))
         manual = [m for m in state.get("manualGames") or [] if isinstance(m, str)]
         if outside_home and root not in manual:
             manual.append(root)
-            print(f"    (Spiel-Ordner beim Spoken Manager eingetragen: {root})")
+            added = True
         state["manualGames"] = manual
         # Taken off the Manager's list in an earlier attempt: put it back
         state["hiddenGames"] = [h for h in state.get("hiddenGames") or [] if h != spoken_game_id(root)]
-        write_json(state_path, state)
 
-    made = []
-    for pack in packs:
-        path = find_child(addons_dir, pack)
-        if not os.path.exists(path):
-            os.makedirs(path)
-            made.append(pack)
-    if made:
-        print(f"    (Ordner für {len(made)} deutsche Sprachpakete angelegt)")
-    write_json(info_path, {"config_dir": config_dir, "addons_dir": addons_dir, "packs": packs})
+    missing = [p for p in packs if not os.path.exists(find_child(addons_dir, p))]
+    info = {"config_dir": config_dir, "addons_dir": addons_dir, "packs": packs}
+    if check:
+        todo = settings != old_settings or state != old_state or missing or read_json(info_path) != info
+        sys.exit(3 if todo else 0)
+    os.makedirs(config_dir, exist_ok=True)
+    if settings != old_settings:
+        if old_settings is not None:
+            shutil.copy2(settings_path, settings_path + ".backup-" + time.strftime("%Y%m%d-%H%M%S"))
+        write_json(settings_path, settings)
+    if state != old_state:
+        if added:
+            print(f"    (Spiel-Ordner beim Spoken Manager eingetragen: {root})")
+        write_json(state_path, state)
+    for pack in missing:
+        os.makedirs(find_child(addons_dir, pack), exist_ok=True)
+    if missing:
+        print(f"    (Ordner für {len(missing)} deutsche Sprachpakete angelegt)")
+    write_json(info_path, info)
 
 
 def folder_size(path):
@@ -1228,6 +1350,264 @@ def cmd_bundle_install(zip_path, sha, addons_dir, backup_root):
             shutil.rmtree(os.path.join(backup_root, old), ignore_errors=True)
     except OSError:
         pass
+
+
+# --- Addons the setup installs itself (ADDONS_JSON): the author's newest release, else a copy
+
+GITHUB_API = os.environ.get("WOWUP_GITHUB_API", "https://api.github.com")
+WOWI_API = os.environ.get("WOWUP_WOWI_API", "https://api.mmoui.com/v4/game/WOW")
+RETRY_SLEEP = float(os.environ.get("WOWUP_RETRY_SLEEP", "2"))
+FOREVER_INTERFACE = "16001"     # WoW: Forever's interface number, as in the addons' .toc files
+
+
+def _get(url, headers=None, dest=None, max_bytes=400_000_000, timeout=60):
+    """GET with three tries. Returns the body, or with `dest` writes it there."""
+    import urllib.error
+    import urllib.request
+    last = None
+    for attempt in range(3):
+        if attempt:
+            time.sleep(RETRY_SLEEP * attempt)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "wowup-deck-setup", **(headers or {})})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                if dest is None:
+                    data = r.read(max_bytes + 1)
+                    if len(data) > max_bytes:
+                        raise ValueError("too large")
+                    return data
+                size = 0
+                with open(dest, "wb") as f:
+                    for chunk in iter(lambda: r.read(1 << 16), b""):
+                        size += len(chunk)
+                        if size > max_bytes:
+                            raise ValueError("too large")
+                        f.write(chunk)
+                return size
+        except urllib.error.HTTPError as e:
+            last = f"HTTP {e.code}"
+            if e.code in (401, 403, 404, 410):    # another try will not change these
+                break
+        except (OSError, ValueError) as e:
+            last = f"{type(e).__name__}: {e}"
+    raise RuntimeError(last or "failed")
+
+
+def _resolve(src, mirror_base, token, device):
+    """Where one source's newest zip is: (url, headers, label, release id, md5 or "")."""
+    if "github" in src:
+        repo = src["github"]
+        rel = json.loads(_get(f"{GITHUB_API}/repos/{repo}/releases/latest",
+                              {"Accept": "application/vnd.github+json"}, max_bytes=5_000_000))
+        assets = {a.get("name"): a.get("browser_download_url") for a in rel.get("assets") or []
+                  if a.get("name") and a.get("browser_download_url")}
+        pick = None
+        if "release.json" in assets:      # the packager's list of which zip is for which game
+            meta = json.loads(_get(assets["release.json"], max_bytes=2_000_000))
+            for r in meta.get("releases") or []:
+                flavors = {str(m.get("flavor")) for m in r.get("metadata") or [] if isinstance(m, dict)}
+                if "forever" in flavors and r.get("filename") in assets:
+                    pick = r["filename"]
+                    break
+        if pick is None and src.get("asset"):
+            pick = next((n for n in sorted(assets) if re.search(src["asset"], n)), None)
+        if pick is None:
+            zips = [n for n in sorted(assets) if n.lower().endswith(".zip")]
+            forever = [n for n in zips if re.search(r"[-_](forever|camelot)\.zip$", n, re.I)]
+            pick = forever[0] if len(forever) == 1 else (zips[0] if len(zips) == 1 else None)
+        if pick is None:
+            raise RuntimeError("no zip for WoW: Forever in the newest release")
+        tag = str(rel.get("tag_name") or "")
+        return assets[pick], {}, f"GitHub {repo} {tag}", f"github:{repo}:{tag}:{pick}", ""
+    if "wowi" in src:
+        wid = int(src["wowi"])
+        data = json.loads(_get(f"{WOWI_API}/filedetails/{wid}.json", max_bytes=5_000_000))
+        entry = data[0] if isinstance(data, list) and data else data
+        url = str(entry.get("downloadUri") or "")
+        if not url.startswith(("https://", "http://127.0.0.1")):
+            raise RuntimeError("no download link")
+        version, md5 = str(entry.get("version") or ""), str(entry.get("checksum") or "").lower()
+        return url, {}, f"WowInterface {version}", f"wowi:{wid}:{version}:{md5}", md5
+    if "mirror" in src:
+        if not mirror_base:
+            raise RuntimeError("no copy configured")
+        name = src["mirror"]
+        return (f"{mirror_base}/{name}", {"Authorization": f"Bearer {token}", "X-WowUp-Device": device},
+                "Kopie", f"mirror:{name}", "")
+    raise RuntimeError(f"unknown source {src!r}")
+
+
+def _zip_addons(zip_path):
+    """The addon folders in a zip (top folders with a .toc file directly inside), or exits."""
+    import zipfile
+    with zipfile.ZipFile(zip_path) as z:
+        if z.testzip() is not None:
+            raise RuntimeError("damaged zip")
+        tocs = {}
+        for m in z.infolist():
+            parts = m.filename.split("/")
+            if m.filename.startswith("/") or "\\" in m.filename or ".." in parts or ":" in parts[0]:
+                raise RuntimeError(f"unsafe path in zip: {m.filename!r}")
+            if (m.external_attr >> 16) & 0o170000 == 0o120000:
+                raise RuntimeError(f"link in zip: {m.filename!r}")
+            if re.fullmatch(r"[^/]+/[^/]+\.toc", m.filename, re.I):
+                tocs.setdefault(parts[0], []).append(z.read(m).decode("utf-8-sig", "replace"))
+        return tocs
+
+
+def _toc_version(folder):
+    """The "## Version" of an installed addon folder ("" if none)."""
+    try:
+        for entry in sorted(os.listdir(folder)):
+            if entry.lower().endswith(".toc"):
+                with open(os.path.join(folder, entry), encoding="utf-8-sig", errors="replace") as f:
+                    m = re.search(r"^## Version:\s*(.+?)\s*$", f.read(), re.M)
+                if m:
+                    return m.group(1)
+    except OSError:
+        pass
+    return ""
+
+
+def _present(addons_dir, folders):
+    for name in folders:
+        path = find_child(addons_dir, name)
+        try:
+            if not any(e.lower().endswith(".toc") for e in os.listdir(path)):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _install_folders(zip_path, folders_in_zip, addons_dir):
+    """Unpacks these top folders of the zip into AddOns, each replacing the old one."""
+    import tempfile
+    import zipfile
+    stage = tempfile.mkdtemp(prefix=".wowup-setup-", dir=os.path.dirname(addons_dir))
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            z.extractall(stage, members=[m for m in z.infolist() if m.filename.split("/")[0] in folders_in_zip])
+        for name in folders_in_zip:
+            dest, old = find_child(addons_dir, name), None
+            if os.path.lexists(dest):
+                old = os.path.join(stage, ".old-" + os.path.basename(dest))
+                os.replace(dest, old)
+            try:
+                os.replace(os.path.join(stage, name), os.path.join(addons_dir, name))
+            except OSError:
+                if old:
+                    os.replace(old, dest)      # put the old one back
+                raise
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def cmd_addons_list():
+    """Checks ADDONS_JSON from stdin; prints the names, one per line."""
+    data = json.loads(sys.stdin.read())
+    if not isinstance(data, list):
+        sys.exit("ADDONS_JSON must be a list")
+    for e in data:
+        name, folders, sources = e.get("name"), e.get("folders"), e.get("sources")
+        if not (isinstance(name, str) and name.strip() and "\t" not in name):
+            sys.exit(f"bad name: {e!r}")
+        if not (isinstance(folders, list) and folders and
+                all(isinstance(f, str) and re.fullmatch(r"[A-Za-z0-9_.!-]+", f) for f in folders)):
+            sys.exit(f"bad folders: {e!r}")
+        if not (isinstance(sources, list) and sources and all(
+                isinstance(s, dict) and len(s.keys() & {"github", "wowi", "mirror"}) == 1 for s in sources)):
+            sys.exit(f"bad sources: {e!r}")
+        for s in sources:
+            if "github" in s and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", str(s["github"])):
+                sys.exit(f"bad GitHub repository: {e!r}")
+            if "wowi" in s and not str(s["wowi"]).isdigit():
+                sys.exit(f"bad WowInterface id: {e!r}")
+            if "mirror" in s and not re.fullmatch(r"[A-Za-z0-9_-]+\.zip", str(s["mirror"])):
+                sys.exit(f"bad copy name: {e!r}")
+        print(name)
+
+
+def cmd_addons_install(spec_path, state_path, work, *addons_dirs):
+    """Installs the addons of ADDONS_JSON into each AddOns folder. Per addon and folder it prints
+    one line: OK (installed or updated), SAME (already the newest), KEEP (left as it is) or
+    FAIL (missing, and no source worked), then a tab, the AddOns folder, the name and a note.
+    An addon someone else installed or updated (WowUp, the player) is never touched. A copy from
+    the server only fills in a missing addon, it never replaces one."""
+    with open(spec_path, encoding="utf-8") as f:
+        spec = json.load(f)              # a list (read_json takes objects only); checked by addons-list
+    state = read_json(state_path) or {}
+    mirror_base = os.environ.get("WOWUP_ADDON_MIRROR", "")
+    token = os.environ.get("WOWUP_ADDON_TOKEN", "")
+    device = os.environ.get("WOWUP_DEVICE_ID", "")
+    zips = {}     # release id -> (zip path, addon folders in it), so each zip is fetched once
+    for addon in spec:
+        name, folders = addon["name"], addon["folders"]
+        for addons_dir in addons_dirs:
+            mine = state.setdefault(addons_dir, {}).get(name)
+            present = _present(addons_dir, folders)
+            version = _toc_version(find_child(addons_dir, folders[0])) if present else ""
+            if present and not (mine and mine.get("version") == version):
+                print(f"KEEP\t{addons_dir}\t{name}\tschon vorhanden (nicht von dieser Einrichtung)")
+                continue
+            done, errors = False, []
+            for src in addon["sources"]:
+                if present and "mirror" in src:
+                    break                  # the installed one stays; a copy is only for a gap
+                try:
+                    url, headers, label, rid, md5 = _resolve(src, mirror_base, token, device)
+                    if present and mine.get("id") == rid:
+                        print(f"SAME\t{addons_dir}\t{name}\t{label}")
+                        done = True
+                        break
+                    if rid not in zips:
+                        path = os.path.join(work, f"addon-{len(zips) + 1}.zip")
+                        _get(url, headers, dest=path)
+                        if md5:
+                            h = hashlib.md5()
+                            with open(path, "rb") as f:
+                                for chunk in iter(lambda: f.read(1 << 20), b""):
+                                    h.update(chunk)
+                            if h.hexdigest() != md5:
+                                raise RuntimeError("checksum does not match")
+                        tocs = _zip_addons(path)
+                        missing = [f for f in folders if f not in tocs]
+                        if missing:
+                            raise RuntimeError("zip lacks " + ", ".join(missing))
+                        if not any(re.search(rf"^## Interface:.*\b{FOREVER_INTERFACE}\b", t, re.M)
+                                   for t in tocs[folders[0]]):
+                            raise RuntimeError("not made for WoW: Forever (no interface " + FOREVER_INTERFACE + ")")
+                        zips[rid] = (path, sorted(tocs))
+                    path, in_zip = zips[rid]
+                    _install_folders(path, in_zip, addons_dir)
+                    state[addons_dir][name] = {
+                        "id": rid, "version": _toc_version(find_child(addons_dir, folders[0])),
+                        "folders": in_zip}
+                    write_json(state_path, state)
+                    print(f"OK\t{addons_dir}\t{name}\t{label}")
+                    done = True
+                    break
+                except Exception as e:     # noqa: BLE001 - every failure means: next source
+                    errors.append(f"{next(iter(src))}: {e}")
+                    print(f"({name}: {next(iter(src))} ging nicht: {e})", file=sys.stderr)
+            if not done:
+                if present:
+                    note = "keine neuere Version erreichbar" if errors else "bleibt, wie es ist (nur als Kopie erhältlich)"
+                    print(f"KEEP\t{addons_dir}\t{name}\t{note}")
+                else:
+                    print(f"FAIL\t{addons_dir}\t{name}\t{'; '.join(errors)}")
+    for path, _ in zips.values():
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def cmd_addons_dir(exe):
+    """Prints the AddOns folder of the WoW client with this program (made if missing)."""
+    addons = find_child(find_child(os.path.dirname(exe), "Interface"), "AddOns")
+    os.makedirs(addons, exist_ok=True)
+    print(addons)
 
 
 # --- Installed Steam games, for freeing space (the setup offers to uninstall one or two)
@@ -1592,6 +1972,10 @@ if __name__ == "__main__":
         "report": cmd_report,
         "selected": cmd_selected,
         "spoken-config": lambda c, d, a, i, *packs: cmd_spoken_config(c, d, a, i, list(packs)),
+        "spoken-config-check": lambda c, d, a, i, *packs: cmd_spoken_config(c, d, a, i, list(packs), True),
+        "addons-list": cmd_addons_list,
+        "addons-install": cmd_addons_install,
+        "addons-dir": cmd_addons_dir,
         "spoken-status": cmd_spoken_status,
         "bundle-list": cmd_bundle_list,
         "bundle-install": cmd_bundle_install,
@@ -1638,6 +2022,11 @@ if [ -f "$STATE/spoken-pending" ] && [ -f "$STATE/helper.py" ] && [ -f "$STATE/s
 fi
 # Reports that could not be sent earlier (no internet) go out now, in the background
 [ -x "$SENDER" ] && { "$SENDER" >/dev/null 2>&1 </dev/null & }
+# The setup's self-update (acts at most every 6 hours), on its own so it outlives this app
+if [ -z "${WOWUP_FROM_SETUP:-}" ] && [ -x "$STATE/self-update.sh" ]; then
+  if command -v setsid >/dev/null 2>&1; then setsid -f "$STATE/self-update.sh" >/dev/null 2>&1 </dev/null
+  else nohup "$STATE/self-update.sh" >/dev/null 2>&1 </dev/null & fi
+fi
 
 attempt() {
   local started=$SECONDS rc
@@ -1686,7 +2075,7 @@ Bitte starte das Steam Deck einmal neu und versuch es dann noch einmal. Klappt e
 fi
 exit 1
 SH
-  } >"$1" && chmod +x "$1"
+  } >"$1.tmp" && chmod +x "$1.tmp" && mv -f "$1.tmp" "$1"
 }
 
 # Call home: writes the sender script and its settings. The start helper uses the same sender,
@@ -1700,7 +2089,7 @@ write_sender() {
   if [ ! -s "$STATE_DIR/device-id" ]; then
     cat /proc/sys/kernel/random/uuid >"$STATE_DIR/device-id" 2>/dev/null || date +%s%N >"$STATE_DIR/device-id"
   fi
-  cat >"$SENDER" <<'SH'
+  cat >"$SENDER.tmp" <<'SH'
 #!/usr/bin/env bash
 # Sends the reports waiting in the outbox to the helper's server (written by the WowUp setup).
 # Oldest first; a report is deleted only after the server answered 2xx. Never asks anything.
@@ -1735,8 +2124,94 @@ fi
 ls -1t "$OUTBOX"/*.txt 2>/dev/null | tail -n +21 | while read -r old; do rm -f "$old"; done
 [ -z "$(ls -A "$OUTBOX" 2>/dev/null)" ]   # exit 0 = everything delivered
 SH
-  chmod +x "$SENDER"
+  chmod +x "$SENDER.tmp" && mv -f "$SENDER.tmp" "$SENDER"
   return 0
+}
+
+# Self-update (see the top of this file): the updater, the address it checks, and its start at
+# every desktop login (the start helper starts it too). Returns 1 if a part could not be written.
+write_updater() {
+  mkdir -p "$AUTOSTART_DIR" || return 1
+  printf '%s\n' "$SETUP_URL" >"$STATE_DIR/update-url" || return 1
+  cat >"$UPDATER.tmp" <<'SH' || return 1
+#!/usr/bin/env bash
+# Keeps the WowUp setup and the addons up to date (written by the WowUp setup; see the top of
+# install-wowup.sh). Started at desktop login (--login: first waits two minutes for the
+# network) and by every start of WowUp or the Spoken Manager. Acts at most every 6 hours
+# (--now: at once). A new release of the setup runs once, without any window; otherwise the
+# installed version runs that way once a week (once a day while something is missing). A
+# release that fails three times is not tried again. Never asks anything.
+STATE="$HOME/.local/share/wowup-setup"
+LOG="$STATE/update.log"
+NEW="$STATE/update-new.sh"
+INSTALLED="$STATE/installed-setup.sh"
+URL=""
+read -r URL <"$STATE/update-url" 2>/dev/null
+[ -n "$URL" ] && command -v curl >/dev/null 2>&1 || exit 0
+[ "${1:-}" = --login ] && sleep "${WOWUP_UPDATE_DELAY:-120}"
+if command -v flock >/dev/null 2>&1; then exec 7>"$STATE/update.lock" && flock -n 7 || exit 0; fi
+if [ "${1:-}" != --now ] && [ -n "$(find "$STATE/update-checked" -mmin -360 2>/dev/null)" ]; then exit 0; fi
+log() { echo "$(date '+%F %T') $*" >>"$LOG"; }
+run_setup() {  # run_setup <script> <why>
+  local rc gentle=(nice -n 10)
+  command -v ionice >/dev/null 2>&1 && gentle=(ionice -c2 -n7 nice -n 10)
+  log "Einrichtung startet ($2)"
+  WOWUP_AUTO_UPDATE=1 timeout 7200 "${gentle[@]}" bash "$1" >>"$LOG" 2>&1 </dev/null 7>&-
+  rc=$?
+  log "Einrichtung beendet (exit $rc)"
+  return "$rc"
+}
+finish() {
+  rm -f "$NEW"
+  if [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 1000000 ]; then
+    tail -n 3000 "$LOG" >"$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"
+  fi
+  exit 0
+}
+rm -f "$NEW"
+if ! curl -fsSL --retry 2 --connect-timeout 20 --max-time 300 -o "$NEW" "$URL" </dev/null 2>>"$LOG" ||
+   ! grep -qx '# WOWUP-SETUP-END' "$NEW" || ! bash -n "$NEW" 2>>"$LOG"; then
+  log "keine neue Version geladen (offline oder unvollständig); später noch einmal"
+  finish
+fi
+touch "$STATE/update-checked"
+if ! cmp -s "$NEW" "$INSTALLED"; then
+  sha="$(sha256sum "$NEW" | cut -d' ' -f1)" fsha="" failed=0
+  read -r fsha failed <"$STATE/update-failed" 2>/dev/null
+  case "$failed" in ''|*[!0-9]*) failed=0 ;; esac
+  [ "$fsha" = "$sha" ] || failed=0
+  if [ "$failed" -lt 3 ]; then
+    if run_setup "$NEW" "neue Version"; then
+      rm -f "$STATE/update-failed"
+      touch "$STATE/update-weekly"
+    else
+      echo "$sha $((failed + 1))" >"$STATE/update-failed"
+    fi
+    finish
+  fi
+  log "die neue Version ist dreimal fehlgeschlagen und wird nicht mehr versucht"
+fi
+every=10080
+[ -f "$STATE/rerun-soon" ] && every=1440
+if [ -f "$INSTALLED" ] && [ -z "$(find "$STATE/update-weekly" -mmin "-$every" 2>/dev/null)" ]; then
+  touch "$STATE/update-weekly"
+  run_setup "$INSTALLED" "regelmäßige Prüfung"
+fi
+finish
+SH
+  chmod +x "$UPDATER.tmp" && mv -f "$UPDATER.tmp" "$UPDATER" || return 1
+  cat >"$UPDATE_AUTOSTART.tmp" <<EOF || return 1
+[Desktop Entry]
+Type=Application
+Name=WowUp-Einrichtung: Aktualisierung
+Comment=Hält die WowUp-Einrichtung und die Addons aktuell (eingerichtet von der WowUp-Einrichtung)
+Exec="$UPDATER" --login
+Icon=system-software-update
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+EOF
+  mv -f "$UPDATE_AUTOSTART.tmp" "$UPDATE_AUTOSTART"
 }
 
 # Puts a copy of the report into the outbox and sends what is waiting there. Sets REPORT_SENT to
@@ -1848,6 +2323,12 @@ fi
 ADDON_DESKTOP_FILE="${ADDON_DESKTOP_FILE:-$DESKTOP_DIR/WowUp-Addonliste.txt}"
 GUIDE_URL="${GUIDE_URL:-https://atomtomate.github.io/deck/}"
 GUIDE_ADDONS_URL="${GUIDE_ADDONS_URL:-https://atomtomate.github.io/deck/#addons}"
+# A browser that really opens: on SteamOS the Firefox icon is only a stand-in that first asks to
+# install Firefox in Discover, so there only installed browser apps (Flatpak) count. Without
+# one, the guide's buttons point to the guide on the phone instead.
+OS_RELEASE="${OS_RELEASE:-/etc/os-release}"
+FLATPAK_SYSTEM_DIR="${FLATPAK_SYSTEM_DIR:-/var/lib/flatpak}"
+BROWSER_APPS="org.mozilla.firefox com.google.Chrome org.chromium.Chromium com.microsoft.Edge com.brave.Browser com.vivaldi.Vivaldi com.opera.Opera io.gitlab.librewolf-community org.kde.falkon org.gnome.Epiphany"
 SETUP_URL="${SETUP_URL:-https://github.com/Atomtomate/deck/releases/latest/download/install-wowup.sh}"
 
 TITLE="WoW-Helfer"
@@ -1869,10 +2350,13 @@ T_HELP="Hilfe anfordern"
 T_CLOSE="Schließen"
 T_MSG_COPIED="Die Addon-Liste ist kopiert. Gehe in WowUp so vor:
 
-⋮ → „Addons importieren/exportieren“ → „Import“ → „Einfügen“ → „Import“ → „Installieren“
+⋮ → „Addons importieren/exportieren“ → „Import“ → „Einfügen“ → „Import“ → „Installieren“"
+T_MSG_NOCOPY="Die Liste konnte nicht kopiert werden. Du findest sie in der Datei „WowUp-Addonliste.txt“ auf dem Desktop."
+T_MSG_GUIDE_OPEN="Die Anleitung mit Bildern ist im Browser geöffnet."
+T_MSG_GUIDE_PHONE_ADDONS="Bilder dazu: in der Anleitung auf dem Handy, Schritt 5."
+T_MSG_GUIDE_PHONE="Die Anleitung mit Bildern öffnest du am besten auf dem Handy:
 
-Die Anleitung mit Bildern ist im Browser geöffnet."
-T_MSG_NOCOPY="Die Liste konnte nicht kopiert werden. Du findest sie in der Datei „WowUp-Addonliste.txt“ auf dem Desktop. Die Anleitung mit Bildern ist im Browser geöffnet."
+atomtomate.github.io/deck"
 T_MSG_HELP_SENT="Die Person, die das hier eingerichtet hat, hat eine Nachricht von dir bekommen und meldet sich bei dir."
 T_MSG_HELP_QUEUED="Die Nachricht ist fertig und wird gesendet, sobald das Steam Deck Internet hat. Die Person, die das hier eingerichtet hat, meldet sich dann bei dir."
 T_MSG_HELP_NONE="Die Nachricht konnte nicht gesendet werden. Bitte schick die Datei „WowUp-Protokoll.txt“ vom Desktop an die Person, die das hier eingerichtet hat."
@@ -1882,6 +2366,19 @@ HAVE_KDIALOG=0
 command -v kdialog >/dev/null 2>&1 && HAVE_KDIALOG=1
 HAVE_ZENITY=0
 command -v zenity >/dev/null 2>&1 && HAVE_ZENITY=1
+
+# have_browser: 0 if a web browser really opens on this device (see BROWSER_APPS above)
+have_browser() {
+  local a
+  command -v xdg-open >/dev/null 2>&1 || return 1
+  for a in $BROWSER_APPS; do
+    if [ -d "$HOME/.local/share/flatpak/app/$a" ] || [ -d "$FLATPAK_SYSTEM_DIR/app/$a" ]; then
+      return 0
+    fi
+  done
+  grep -qs '^ID="\{0,1\}steamos' "$OS_RELEASE" && return 1
+  return 0
+}
 
 # Starts a program on its own, so this window can close while it keeps running
 detach() {
@@ -1952,11 +2449,17 @@ copy_to_clipboard() {  # copy_to_clipboard <file>
 do_addons() {
   local src="$ADDON_FILE"
   [ -s "$src" ] || src="$ADDON_DESKTOP_FILE"
-  local copied=0
+  local copied=0 text guide="$T_MSG_GUIDE_PHONE_ADDONS"
   copy_to_clipboard "$src" && copied=1
   detach "$LAUNCHER"
-  detach xdg-open "$GUIDE_ADDONS_URL"
-  if [ "$copied" = 1 ]; then msg "$T_MSG_COPIED"; else msg "$T_MSG_NOCOPY"; fi
+  if have_browser; then
+    detach xdg-open "$GUIDE_ADDONS_URL"
+    guide="$T_MSG_GUIDE_OPEN"
+  fi
+  if [ "$copied" = 1 ]; then text="$T_MSG_COPIED"; else text="$T_MSG_NOCOPY"; fi
+  msg "$text
+
+$guide"
 }
 
 do_help() {
@@ -2000,7 +2503,7 @@ main() {
     choice="$(menu)" || break
     case "$choice" in
       1) do_addons ;;
-      2) detach xdg-open "$GUIDE_URL" ;;
+      2) if have_browser; then detach xdg-open "$GUIDE_URL"; else msg "$T_MSG_GUIDE_PHONE"; fi ;;
       3) detach "$LAUNCHER" ;;
       4) detach "$SPOKEN_LAUNCHER" ;;
       5) detach "$SETUP_SHELL" -c "$SETUP_CMD" ;;
@@ -2038,10 +2541,18 @@ move_old_shortcuts() {
 # German voices: the Manager's settings, its game list, the empty pack folders, a space check.
 # Problems become a "Hinweis"; WowUp works without this.
 setup_spoken() {
-  stop_spoken
-  if ! python3 "$PY" spoken-config "$SPOKEN_CONFIG_DIR" "$FOREVER_DIR" "$ADDONS_DIR" "$SPOKEN_INFO" $SPOKEN_PACKS; then
-    warn "$T_WARN_SPOKEN_SETUP" SPOKEN-SETTINGS
-    return 0
+  # Only a change needs the Manager closed (it would overwrite its settings when it quits)
+  if python3 "$PY" spoken-config-check "$SPOKEN_CONFIG_DIR" "$FOREVER_DIR" "$ADDONS_DIR" "$SPOKEN_INFO" $SPOKEN_PACKS 2>/dev/null; then
+    info "$T_SPOKEN_KNOWN"
+  elif [ "$AUTO" = 1 ] && pgrep -f "$spoken_running_pattern" >/dev/null 2>&1; then
+    info "$(printf "$T_RUNNING_LATER" "Der Spoken Manager")"
+    DEFERRED=1
+  else
+    stop_spoken
+    if ! python3 "$PY" spoken-config "$SPOKEN_CONFIG_DIR" "$FOREVER_DIR" "$ADDONS_DIR" "$SPOKEN_INFO" $SPOKEN_PACKS; then
+      warn "$T_WARN_SPOKEN_SETUP" SPOKEN-SETTINGS
+      return 0
+    fi
   fi
   # Status reports at each start until everything has arrived (see the start helper)
   if python3 "$PY" spoken-status "$SPOKEN_INFO" >/dev/null 2>&1; then
@@ -2049,7 +2560,8 @@ setup_spoken() {
     info "(Spoken und alle deutschen Sprachpakete sind schon da)"
     return 0
   fi
-  echo 0 >"$STATE_DIR/spoken-pending"
+  # (the self-update keeps the count of status reports sent so far)
+  [ "$AUTO" = 1 ] && [ -f "$STATE_DIR/spoken-pending" ] || echo 0 >"$STATE_DIR/spoken-pending"
   free_up_space "$ADDONS_DIR" "$SPOKEN_MIN_FREE_KB" "$T_SPACE_FOR_VOICES" || warn "$T_WARN_SPOKEN_SPACE" SPOKEN-SPACE
   return 0
 }
@@ -2073,6 +2585,48 @@ install_bundles() {
   return 0
 }
 
+# The addons of ADDONS_JSON, into every WoW: Forever found (see there). A missing one is a
+# "Hinweis" (the self-update tries again after a day); WowUp's Import is the fallback then.
+install_addons() {
+  local ct exe dir dirs=() device="" rc st d name note missing
+  [ -s "$WORK/addon-names.txt" ] || return 0
+  progress_text "$T_ADDONS_INSTALLING"
+  info "$T_ADDONS_INSTALLING"
+  while IFS=$'\t' read -r ct _ exe; do
+    [ "$ct" = 10 ] || continue
+    dir="$(python3 "$PY" addons-dir "$exe")" && [ -d "$dir" ] && dirs+=("$dir")
+  done <"$WORK/clients.tsv"
+  if [ "${#dirs[@]}" -eq 0 ]; then
+    warn "$T_WARN_ADDONS $(paste -sd, "$WORK/addon-names.txt" | sed 's/,/, /g')" ADDONS-NODIR
+    return 0
+  fi
+  read -r device <"$STATE_DIR/device-id" 2>/dev/null
+  WOWUP_ADDON_MIRROR="$ADDON_MIRROR" WOWUP_ADDON_TOKEN="$REPORT_TOKEN" WOWUP_DEVICE_ID="$device" \
+    timeout 3600 python3 "$PY" addons-install "$WORK/addons.json" "$ADDON_STATE" "$WORK" "${dirs[@]}" \
+    >"$WORK/addons.out"
+  rc=$?
+  [ "$rc" -eq 0 ] || echo "    (die Addon-Installation endete mit Fehlercode $rc)"
+  while IFS=$'\t' read -r st d name note; do
+    [ "${#dirs[@]}" -gt 1 ] && note="$note | $d"
+    case "$st" in
+      OK) info "$T_BUNDLE_OK $name ($note)" ;;
+      SAME) info "$name: $T_ADDON_SAME ($note)" ;;
+      KEEP) info "$name: $note" ;;
+      FAIL) info "$name: FEHLT ($note)" ;;
+    esac
+  done <"$WORK/addons.out"
+  # Missing: every addon that is not OK, SAME or KEEP in each of the folders
+  missing="$(awk -F'\t' -v n="${#dirs[@]}" 'NR == FNR { want[$0] = 1; next }
+      $1 ~ /^(OK|SAME|KEEP)$/ { ok[$3]++ } END { for (a in want) if (ok[a] < n) print a }' \
+      "$WORK/addon-names.txt" "$WORK/addons.out" | sort | paste -sd, - | sed 's/,/, /g')"
+  if [ -n "$missing" ]; then
+    warn "$T_WARN_ADDONS $missing" ADDONS-MISSING
+  else
+    ADDONS_INSTALLED=1
+  fi
+  return 0
+}
+
 # Writes WowUp-Protokoll.txt to the desktop: the setup log plus everything needed to find a
 # problem from afar. Runs at the end of every run, also after an error or when the window is
 # closed early, so the file on the desktop is always from the latest run. Every part is best
@@ -2086,6 +2640,7 @@ write_report() {  # write_report <exit code>
     if [ "$rc" -ne 0 ]; then echo "Ergebnis: FEHLER (exit $rc)"
     elif [ -n "$WARN_CODES" ]; then echo "Ergebnis: OK mit Hinweisen ($WARN_CODES)"
     else echo "Ergebnis: OK"; fi
+    [ "$AUTO" = 1 ] && echo "Modus: automatische Aktualisierung (ohne Fenster)"
     echo
     cat "$LOG"
     echo
@@ -2126,13 +2681,21 @@ write_report() {  # write_report <exit code>
     ls -la "$SPOKEN_CONFIG_DIR" "$AUTOSTART_DIR"
     pgrep -af "$spoken_running_pattern" | cut -c1-250
     echo "[spoken-start.log, Ende]"; tail -n 40 "$SPOKEN_START_LOG"
+    echo; echo "--- Addons (von dieser Einrichtung installiert)"
+    [ -n "$WORK" ] && cat "$WORK/addons.out"
+    echo "[addons-installed.json]"; cat "$ADDON_STATE"
+    echo; echo "--- Selbst-Update"
+    ls -la "$UPDATER" "$INSTALLED_SETUP" "$UPDATE_AUTOSTART"
+    grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} ' "$STATE_DIR/update.log" | tail -n 15
     echo; echo "--- Berichte an den Helfer (send.log, Ende)"
     tail -n 10 "$STATE_DIR/send.log"
   } >"$tmp" 2>&1
   mv -f "$tmp" "$REPORT_FILE" 2>/dev/null || cp -f "$tmp" "$REPORT_FILE" 2>/dev/null
-  if [ "$rc" -ne 0 ]; then send_report setup error "$REPORT_FILE"
-  elif [ -n "$WARN_CODES" ]; then send_report setup warn "$REPORT_FILE"
-  else send_report setup ok "$REPORT_FILE"; fi
+  local kind=setup
+  [ "$AUTO" = 1 ] && kind=update
+  if [ "$rc" -ne 0 ]; then send_report "$kind" error "$REPORT_FILE"
+  elif [ -n "$WARN_CODES" ]; then send_report "$kind" warn "$REPORT_FILE"
+  else send_report "$kind" ok "$REPORT_FILE"; fi
   return 0
 }
 
@@ -2142,6 +2705,7 @@ finish() {
   reopen_steam
   progress_close
   [ "$REPORT_WRITTEN" = 1 ] || write_report "$1"
+  [ "$AUTO" = 1 ] && rm -f "$AUTO_MARKER"
   [ -n "$WORK" ] && rm -rf "$WORK"
 }
 
@@ -2159,12 +2723,20 @@ start_wowup() { launch_detached "$LAUNCHER"; }
 start_spoken() {
   rm -f "$SPOKEN_START_FAILED_MARKER"
   SPOKEN_STARTED_AT=$SECONDS
+  if pgrep -f "$spoken_running_pattern" >/dev/null 2>&1; then
+    SPOKEN_WAS_RUNNING=1
+    return 0
+  fi
   launch_detached "$SPOKEN_LAUNCHER"
 }
 
 # The start helper needs up to 20 seconds per way of starting to tell a failed start
 check_spoken() {
   local _
+  if [ "$SPOKEN_WAS_RUNNING" = 1 ]; then
+    info "$(printf "$T_ALREADY_RUNNING" "Der Spoken Manager")"
+    return 0
+  fi
   for _ in $(seq 1 75); do
     if [ -f "$SPOKEN_START_FAILED_MARKER" ]; then
       echo "--- spoken-start.log (Ende):"; tail -n 40 "$SPOKEN_START_LOG" 2>/dev/null
@@ -2184,6 +2756,10 @@ check_spoken() {
 # WowUp failed. Not being able to confirm the start is never treated as an error.
 start_and_check_wowup() {
   local since _
+  if pgrep -f "$wowup_running_pattern" >/dev/null 2>&1; then
+    info "$(printf "$T_ALREADY_RUNNING" WowUp)"
+    return 0
+  fi
   rm -f "$START_FAILED_MARKER"
   since="$(date +%s)"
   sleep 1
@@ -2208,6 +2784,12 @@ start_and_check_wowup() {
 # Main
 # =============================================================================
 WORK="" REPORT_WRITTEN=0 REPORT_SENT=off WARN_CODES="" WARN_TEXT="" SPOKEN_READY=0 SPOKEN_STARTED_AT=0
+SPOKEN_WAS_RUNNING=0 ADDONS_INSTALLED=0 DEFERRED=0 SELF_COPY=""
+
+# The self-update's runs (WOWUP_AUTO_UPDATE=1, see the top of this file): no window, no start
+if [ "$AUTO" = 1 ]; then
+  export WOWUP_NO_POPUPS=1 WOWUP_NO_START=1 WOWUP_GUI=0
+fi
 
 # The launcher starts the setup without a terminal (WOWUP_GUI=1): then a progress window shows
 # the steps. Without kdialog it falls back to a terminal window, as before. (Before the lock,
@@ -2231,11 +2813,20 @@ fi
 # Best effort: without flock, or if the lock file cannot be opened, the setup just runs.
 if command -v flock >/dev/null 2>&1 && { exec 9>"$STATE_DIR/lock"; } 2>/dev/null; then
   if ! flock -n 9; then
-    popup info "$T_ERR_RUNNING"
-    printf '%b\n' "$T_ERR_RUNNING"
-    exit 0
+    # The self-update has no window: wait for it rather than point to "another window"
+    if [ "$AUTO" != 1 ] && [ -f "$AUTO_MARKER" ]; then
+      printf '%b\n' "$T_WAIT_AUTO"
+      progress_open "$T_WAIT_AUTO"
+    fi
+    if [ "$AUTO" = 1 ] || [ ! -f "$AUTO_MARKER" ] || ! flock -w 1800 9; then
+      progress_close
+      popup info "$T_ERR_RUNNING"
+      printf '%b\n' "$T_ERR_RUNNING"
+      exit 0
+    fi
   fi
 fi
+[ "$AUTO" = 1 ] && echo $$ >"$AUTO_MARKER" 2>/dev/null
 
 # The download progress bar goes to the terminal only, not into the log
 if { : >/dev/tty; } 2>/dev/null; then TTY=/dev/tty; else TTY=/dev/null; fi
@@ -2250,7 +2841,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 141' PIPE
 trap 'exit 143' TERM
-progress_open "$T_STARTING"
+if [ -n "$PROGRESS" ]; then progress_text "$T_STARTING"; else progress_open "$T_STARTING"; fi
 write_sender   # first, so even the earliest failure can be reported
 echo "===== WowUp-Einrichtung $(date '+%Y-%m-%d %H:%M:%S') | Version $SETUP_VERSION ====="
 echo "System: $(grep -s '^PRETTY_NAME=' /etc/os-release | cut -d= -f2 | tr -d '"')" \
@@ -2267,6 +2858,11 @@ rm -f "$DESKTOP_DIR/WowUp-Einrichtung-Problem.txt"   # report file name of older
 rm -rf "$STATE_DIR"/tmp.* "$STATE_DIR"/icon.* "$STATE_DIR"/protokoll.tmp 2>/dev/null   # leftovers of an interrupted run
 write_helper || fail "$T_ERR_SETUP" HELPER
 WORK="$(mktemp -d "$STATE_DIR/tmp.XXXXXX")" || { WORK=""; fail "$T_ERR_SETUP" TMP; }
+# A copy of this script: after a complete run it becomes INSTALLED_SETUP, which the
+# self-update compares new releases with
+if [ -f "$0" ] && grep -qx '# WOWUP-SETUP-END' "$0" 2>/dev/null && cp -f "$0" "$WORK/self.sh" 2>/dev/null; then
+  SELF_COPY="$WORK/self.sh"
+fi
 # Room for the downloads; if it is short, the player may uninstall a game or two
 free_up_space "$HOME" "$MIN_FREE_KB" "$T_SPACE_FOR_SETUP" || fail "$T_ERR_SPACE" SPACE
 
@@ -2286,6 +2882,8 @@ grep -q $'^10\t' "$WORK/clients.tsv" || fail "$T_ERR_NO_FOREVER" NO-FOREVER
 # anything is changed, so they cannot pass silently (the tests check it)
 ADDON_COUNT="$(printf '%s' "$ADDON_IMPORT_JSON" | python3 "$PY" addons "$ADDON_FILE")" || fail "$T_ERR_SETUP" ADDON-LIST
 printf '%s' "$BUNDLE_JSON" | python3 "$PY" bundle-list >"$WORK/bundles.tsv" || fail "$T_ERR_SETUP" BUNDLE-LIST
+printf '%s' "$ADDONS_JSON" >"$WORK/addons.json" &&
+  python3 "$PY" addons-list <"$WORK/addons.json" >"$WORK/addon-names.txt" || fail "$T_ERR_SETUP" ADDONS-LIST
 
 # --- 2. Download WowUp and the Spoken Manager -----------------------------------
 say "$T_STEP2"
@@ -2309,8 +2907,16 @@ fi
 
 # --- 3. Tell WowUp where WoW is -------------------------------------------------
 say "$T_STEP3"
-stop_wowup
-python3 "$PY" configure "$WOWUP_CONFIG_DIR" "$WORK/clients.tsv" "$WOWUP_LANGUAGE" || fail "$T_ERR_SETUP" SETTINGS
+# Only a change needs WowUp closed (it would overwrite its settings when it quits)
+if python3 "$PY" configure "$WOWUP_CONFIG_DIR" "$WORK/clients.tsv" "$WOWUP_LANGUAGE" check 2>/dev/null; then
+  info "$T_WOWUP_KNOWN"
+elif [ "$AUTO" = 1 ] && pgrep -f "$wowup_running_pattern" >/dev/null 2>&1; then
+  info "$(printf "$T_RUNNING_LATER" WowUp)"
+  DEFERRED=1
+else
+  stop_wowup
+  python3 "$PY" configure "$WOWUP_CONFIG_DIR" "$WORK/clients.tsv" "$WOWUP_LANGUAGE" || fail "$T_ERR_SETUP" SETTINGS
+fi
 # The WoW: Forever that WowUp now manages gets the voice packs and the bundled addons
 FOREVER_DIR="" ADDONS_DIR=""
 { read -r FOREVER_DIR; read -r ADDONS_DIR; } < <(python3 "$PY" selected "$WOWUP_CONFIG_DIR/preferences.json")
@@ -2324,6 +2930,7 @@ else
   [ "$SPOKEN_READY" = 1 ] && setup_spoken
   install_bundles
 fi
+install_addons
 
 # --- 5. Shortcuts ------------------------------------------------------------------
 say "$T_STEP5"
@@ -2339,6 +2946,7 @@ if [ "$SPOKEN_READY" = 1 ]; then
   fi
 fi
 write_helfer || warn "$T_WARN_HELFER" HELFER
+write_updater || warn "$T_WARN_UPDATER" UPDATER
 
 # --- 6. Start the Spoken Manager and WowUp, show the remaining steps -----------------
 if [ "${WOWUP_NO_START:-0}" != 1 ]; then
@@ -2349,7 +2957,9 @@ if [ "${WOWUP_NO_START:-0}" != 1 ]; then
 fi
 
 MESSAGE="$T_DONE$T_FIRST_RUN"
-if [ "${ADDON_COUNT:-0}" -gt 0 ] 2>/dev/null; then
+if [ "$ADDONS_INSTALLED" = 1 ]; then
+  MESSAGE="$MESSAGE$T_ADDONS_DONE"
+elif [ "${ADDON_COUNT:-0}" -gt 0 ] 2>/dev/null && [ "$AUTO" != 1 ]; then
   # The list goes on the clipboard for "Einfügen", and on the desktop in case that fails
   cp -f "$ADDON_FILE" "$ADDON_DESKTOP_FILE"
   copy_to_clipboard "$ADDON_FILE" || echo "(Zwischenablage nicht verfügbar)"
@@ -2359,8 +2969,17 @@ fi
 
 say "$T_DONE"
 printf '%b\n' "${MESSAGE#"$T_DONE"}"
-# The setup is complete here: write the report now, so closing the window while the message
-# below is open does not turn the result into an error
+# The setup is complete here. This version counts as installed (the self-update compares new
+# releases with it); something missing or put off makes the self-update come back after a day.
+if [ -n "$SELF_COPY" ] && cp -f "$SELF_COPY" "$INSTALLED_SETUP.tmp" 2>/dev/null; then
+  mv -f "$INSTALLED_SETUP.tmp" "$INSTALLED_SETUP"
+fi
+case " $WARN_CODES " in
+  *" ADDONS-MISSING "*|*" ADDONS-NODIR "*) : >"$STATE_DIR/rerun-soon" ;;
+  *) if [ "$DEFERRED" = 1 ]; then : >"$STATE_DIR/rerun-soon"; else rm -f "$STATE_DIR/rerun-soon"; fi ;;
+esac
+# Write the report now, so closing the window while the message below is open does not turn
+# the result into an error
 write_report 0
 if [ -n "$WARN_TEXT" ]; then
   # Problems that did not stop the setup come first, with what happens to the report
