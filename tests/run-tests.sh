@@ -142,6 +142,11 @@ check "start helper is executable" test -x "$FAKE_HOME/Applications/wowup-start.
 check "app menu entry exists" test -x "$APPS/wowup.desktop"
 check "desktop shortcut exists" test -x "$FAKE_HOME/Desktop/WowUp.desktop"
 check "WowUp icon extracted and used" grep -q "^Icon=$STATE/wowup.png$" "$APPS/wowup.desktop"
+check "WoW-Helfer installed and executable" test -x "$FAKE_HOME/Applications/wowup-helfer.sh"
+check "installed WoW-Helfer is helfer/wowup-helfer.sh (embedded copy up to date)" \
+  cmp -s "$FAKE_HOME/Applications/wowup-helfer.sh" "$SETUP_DIR/helfer/wowup-helfer.sh"
+check "WoW-Helfer in the app menu" grep -qx "Exec=\"$FAKE_HOME/Applications/wowup-helfer.sh\"" "$APPS/wowup-helfer.desktop"
+check "WoW-Helfer on the desktop" test -x "$FAKE_HOME/Desktop/WoW-Helfer.desktop"
 check "both WoW: Forever copies, Retail and Classic Era (SD card) in WowUp" prefs_check 'sorted(i["clientType"] for i in inst) == [0, 6, 10, 10]'
 check "earlier entry for the same game kept, not added twice" prefs_check 'sum(real(i["location"]) == FOREVER for i in inst) == 1 and any(i["id"] == "earlier" for i in inst)'
 check "earlier entry corrected from Retail to WoW: Forever" prefs_check '[i["clientType"] for i in inst if i["id"] == "earlier"] == [10]'
@@ -183,7 +188,7 @@ check "none in the abandoned WoW: Forever" test ! -e "$OLD_FOREVER/Interface/Add
 check "game in the home folder not added to the Manager's list (it finds it itself)" test ! -e "$SPOKEN_CFG/state.json"
 check "status reports pending until the voices have arrived" test -f "$STATE/spoken-pending"
 check "report has the voices' status" bash -c "grep -q 'Spoken Manager und deutsche Stimmen' '$REPORT' && grep -q 'SpokenBossesAudio_deDE: 0 Dateien' '$REPORT'"
-check "final message mentions the German voices" grep -q "Deutsche Stimmen: Das Programm „Spoken Manager“" "$ROOT/run1.log"
+check "final message mentions the German voices" grep -q "Die deutschen Stimmen laden jetzt von selbst" "$ROOT/run1.log"
 mkdir -p "$CACHE" && cp -f "$FAKE_HOME/Applications/WowUp.AppImage" "$FAKE_HOME/Applications/Spoken-Manager.AppImage" "$CACHE/" 2>/dev/null
 
 echo "== Test 2: running it again changes nothing"
@@ -194,6 +199,35 @@ check "second run skips the Spoken Manager download" grep -q "Spoken Manager ist
 check "no duplicate installations" prefs_check 'len(inst) == 4 and len({i["id"] for i in inst}) == 4'
 check "own shortcuts are not moved aside" test -x "$APPS/wowup.desktop" -a -x "$FAKE_HOME/Desktop/WowUp.desktop" -a -x "$APPS/spoken-manager.desktop" -a -x "$FAKE_HOME/Desktop/Spoken-Manager.desktop"
 check "report still says OK" grep -q "^Ergebnis: OK$" "$REPORT"
+
+echo "== Test 2a: the closing message's button for the picture guide"
+STUBS="$ROOT/stubs"; mkdir -p "$STUBS"
+cat >"$STUBS/kdialog" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >>"$STUB_LOG/kdialog.log"
+exit "${KDIALOG_ANSWER:-0}"
+EOF
+cat >"$STUBS/xdg-open" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >>"$STUB_LOG/xdg-open.log"
+EOF
+chmod +x "$STUBS/kdialog" "$STUBS/xdg-open"
+run_with_popups() {  # run_with_popups <logfile> <kdialog exit code: 0 = guide button, 1 = OK>
+  rm -f "$ROOT/kdialog.log" "$ROOT/xdg-open.log"
+  env -i HOME="$FAKE_HOME" PATH="$STUBS:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 DISPLAY=:99 \
+    STUB_LOG="$ROOT" KDIALOG_ANSWER="$2" \
+    WOWUP_SEARCH_ROOTS="$FAKE_HOME:$SD" WOWUP_NO_START=1 WOWUP_NO_POPUPS=0 \
+    bash "$SCRIPT" >"$1" 2>&1
+  sleep 1   # the browser is started in the background
+}
+run_with_popups "$ROOT/run2a.log" 0; rc=$?
+check "setup finishes without error (exit $rc)" test "$rc" -eq 0
+check "closing message has the button 'Anleitung mit Bildern' and OK" \
+  grep -q -- "--yes-label Anleitung mit Bildern --no-label OK --yesno WowUp ist installiert" "$ROOT/kdialog.log"
+check "closing message is short (under 700 characters)" test "$(wc -m <"$ROOT/kdialog.log")" -lt 700
+check "the button opens the guide at the WowUp step" grep -qx "https://atomtomate.github.io/deck/#wowup" "$ROOT/xdg-open.log"
+run_with_popups "$ROOT/run2a2.log" 1
+check "OK opens nothing" test ! -e "$ROOT/xdg-open.log"
 
 echo "== Test 2b: WoW: Forever on the SD card (newest played)"
 SDFOREVER="$SD/steamapps/compatdata/43/pfx/drive_c/Program Files (x86)/World of Warcraft/_forever_"
@@ -375,7 +409,7 @@ PY
 launch "http://127.0.0.1:8765/install-wowup.sh" "$ROOT/run8a.log"
 check "launcher downloads and runs the setup" grep -q "Schritt 4 von 6" "$ROOT/run8a.log"
 check "launcher fetches the newest release's install-wowup.sh" \
-  grep -q "^Exec=.* -o /tmp/wowup-setup.sh 'https://github.com/Atomtomate/wow-forever-deck-setup/releases/latest/download/install-wowup.sh' " "$LAUNCHER"
+  grep -q "^Exec=.* -o /tmp/wowup-setup.sh 'https://github.com/Atomtomate/deck/releases/latest/download/install-wowup.sh' " "$LAUNCHER"
 check "launcher URL is safe in a .desktop file (no % \" \` \$ \\)" \
   bash -c "! sed -n \"s/^Exec=.* -o \/tmp\/wowup-setup.sh '\([^']*\)'.*/\1/p\" '$LAUNCHER' | grep -q '[%\"\`\$\\\\]'"
 check "the real script calls home over https, with a token" \
@@ -482,6 +516,13 @@ check "report on the desktop" grep -q "Fehlercode: NO-WOW" "$REPORT"
 
 echo "== Test 12: the report receiver (the server side of the call home)"
 check "receiver tests pass (tests/test-receiver.sh)" bash "$HERE/test-receiver.sh"
+
+echo "== Test 13: the WoW-Helfer window"
+check "WoW-Helfer tests pass (tests/test-helfer.sh)" bash "$HERE/test-helfer.sh"
+check "the picture guide has every section the setup and the helper link to" \
+  bash -c 'for id in wowup addons; do grep -q "id=.$id." "$1" || exit 1; done' _ "$SETUP_DIR/docs/index.html"
+check "the guide's download button is the launcher of the newest release" \
+  grep -q 'href="https://github.com/Atomtomate/deck/releases/latest/download/WowUp-installieren.desktop"' "$SETUP_DIR/docs/index.html"
 
 echo
 echo "Passed: $PASS  Failed: $FAILED   (logs in $ROOT)"

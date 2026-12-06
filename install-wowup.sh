@@ -13,7 +13,8 @@
 #      every desktop login) and puts empty folders for the German voice packs into WoW:
 #      Forever's AddOns folder; the Manager then installs Spoken and those packs by itself.
 #      Also unpacks the bundled addons that WowUp cannot install (BUNDLE_JSON below).
-#   5. adds WowUp and the Spoken Manager to the desktop and the app menu
+#   5. adds WowUp, the Spoken Manager and the WoW-Helfer (a window with big buttons:
+#      take over the addons, picture guide, repair, ask for help) to the desktop and the app menu
 #   6. starts both, checks that WowUp really started and read its settings, puts the addon list
 #      on the clipboard for WowUp's Import feature and shows the remaining steps in a window
 #
@@ -60,7 +61,7 @@ set -uo pipefail
 # Leave "addons" empty to skip the addon step. Leave Spoken out: the Spoken Manager handles it.
 # GitHub addons are listed as "owner/repo"; WowUp takes the release whose release.json lists
 # the "forever" flavor (or a zip named *-forever.zip). Provider names: "Wago", "GitHub".
-# The set (see wow-forever-addons-v2.md, Core): Questie (quests on map and minimap; the Wago
+# The set (see notes/addons.md, Core): Questie (quests on map and minimap; the Wago
 # release includes QuestieDB), Pawn (upgrade arrows), Baganator + Syndicator (one bag window;
 # Baganator needs Syndicator), TomTom (coordinates, waypoint arrow), GTFO (warning sound when
 # standing in fire), Dialogue UI (big, readable quest text; Spoken has a mode for it),
@@ -125,6 +126,9 @@ REPORT_TOKEN="BWnN04RttwtrKMxJqg8TxRbwORBTC-cy"   # readable here, so it only ke
 REPORT_URL="${WOWUP_REPORT_URL:-$REPORT_URL}"
 REPORT_TOKEN="${WOWUP_REPORT_TOKEN:-$REPORT_TOKEN}"
 
+# The picture guide (docs/index.html in this repository, on GitHub Pages); its sections have ids
+GUIDE_URL="https://atomtomate.github.io/deck/"
+
 INSTALL_DIR="$HOME/Applications"
 APPIMAGE="$INSTALL_DIR/WowUp.AppImage"
 LAUNCHER="$INSTALL_DIR/wowup-start.sh"
@@ -153,6 +157,9 @@ SPOKEN_START_FAILED_MARKER="$STATE_DIR/spoken-start-failed"
 SPOKEN_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/Spoken Manager"
 SPOKEN_INFO="$STATE_DIR/spoken.json"   # where the packs go, for status reports
 SPOKEN_MENU_ENTRY="$APPS_DIR/spoken-manager.desktop"
+# The WoW-Helfer window: helfer/wowup-helfer.sh in the repository, embedded in write_helfer
+HELFER="$INSTALL_DIR/wowup-helfer.sh"
+HELFER_MENU_ENTRY="$APPS_DIR/wowup-helfer.desktop"
 AUTOSTART_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
 SPOKEN_AUTOSTART="$AUTOSTART_DIR/wowup-setup-spoken-manager.desktop"
 
@@ -195,17 +202,17 @@ T_WARN_SPOKEN_DL="Achtung: Der Spoken Manager für die deutschen Stimmen konnte 
 T_WARN_SPOKEN_SETUP="Achtung: Die deutschen Stimmen konnten nicht vollständig eingerichtet werden."
 T_WARN_SPOKEN_START="Achtung: Der Spoken Manager für die deutschen Stimmen startet nicht richtig."
 T_WARN_SPOKEN_SPACE="Achtung: Für die deutschen Stimmen ist auf dem Laufwerk mit World of Warcraft zu wenig Platz frei (gebraucht werden etwa 3 GB). Bitte mach Platz frei, zum Beispiel, indem du ein Spiel löschst, das du nicht mehr spielst. Danach lädt der Spoken Manager die Stimmen von selbst, sobald du das nächste Mal in den Desktop-Modus wechselst."
+T_WARN_HELFER="Achtung: Der WoW-Helfer konnte nicht eingerichtet werden. WowUp funktioniert trotzdem."
 T_WARN_BUNDLE="Achtung: Dieses Addon konnte nicht installiert werden (bitte starte die Einrichtung später noch einmal):"
 T_WARN_REPORT="\n\nDie Person, von der du diese Einrichtung bekommen hast, bekommt darüber automatisch einen Bericht."
 T_WARN_REPORT_LOCAL="\n\nBitte schick die Datei „WowUp-Protokoll.txt“ vom Desktop an die Person, von der du diese Einrichtung bekommen hast."
 
-T_DONE="WowUp ist installiert und mit World of Warcraft verbunden.\n\nAb jetzt startest du WowUp im Desktop-Modus über das WowUp-Symbol auf dem Desktop."
-T_FIRST_RUN="\n\nFalls WowUp „Einrichtung der WowUp-Berechtigungen“ zeigt: Lass „Aktiviere Wago.io Addon-Anbieter“ eingeschaltet und klicke auf „Bestätigen“."
-T_WAGO="\n\nDanach erscheint vielleicht noch ein Fenster von Wago zu Datenschutz und Werbung. Klicke dort auf „Accept“ (auf Deutsch „Akzeptieren“)."
-T_IMPORT="\n\nSo installierst du die Addons:\n1. Klicke links auf „Meine Addons“.\n2. Klicke oben rechts neben „Auf Updates prüfen“ auf den Knopf mit den drei Punkten (⋮).\n3. Klicke auf „Addons importieren/exportieren“ und dann auf den Reiter „Import“.\n4. Klicke auf „Einfügen“, dann auf „Import“ und zum Schluss auf „Installieren“."
-T_IMPORT_FALLBACK="\n\nFalls bei „Einfügen“ nichts erscheint: Starte die Einrichtung noch einmal und versuch es dann erneut. Hilft das nicht, öffne die Datei „WowUp-Addonliste.txt“ auf dem Desktop, klicke mit der rechten Maustaste (am Steam Deck die Taste L2) in den Text, wähle „Alles auswählen“ und dann „Kopieren“, und klicke in WowUp noch einmal auf „Einfügen“."
-T_SPOKEN="\n\nDeutsche Stimmen: Das Programm „Spoken Manager“ lädt jetzt Spoken und die deutschen Stimmen herunter (etwa 2,7 GB, das kann eine Stunde dauern). Dort musst du nichts klicken. Lass das Steam Deck so lange im Desktop-Modus. Wird es nicht fertig, lädt es beim nächsten Mal im Desktop-Modus von selbst weiter."
-T_KEEP_OPEN="\n\nDieses Fenster kannst du offen lassen, während du die Schritte machst."
+T_DONE="WowUp ist installiert und mit World of Warcraft verbunden."
+T_FIRST_RUN="\n\nIn WowUp: „Bestätigen“ klicken, dann im Wago-Fenster den blauen Knopf „Accept“."
+T_IMPORT="\n\nAddons übernehmen (die Liste ist schon kopiert):\n⋮ oben rechts → „Addons importieren/exportieren“ → „Import“ → „Einfügen“ → „Import“ → „Installieren“."
+T_IMPORT_FALLBACK="\n\nKlappt „Einfügen“ nicht: auf dem Desktop den „WoW-Helfer“ öffnen → „Addons in WowUp übernehmen“."
+T_SPOKEN="\n\nDie deutschen Stimmen laden jetzt von selbst (etwa eine Stunde). Bitte so lange im Desktop-Modus bleiben."
+T_GUIDE_BUTTON="Anleitung mit Bildern"
 
 # =============================================================================
 # Helpers
@@ -235,6 +242,32 @@ popup() {
     fi
   fi
   return 0
+}
+
+# open_guide [section id]: the picture guide in the browser, without waiting for it
+open_guide() {
+  command -v xdg-open >/dev/null 2>&1 || return 0
+  (xdg-open "$GUIDE_URL${1:+#$1}" >/dev/null 2>&1 9>&- &)
+}
+
+# popup_guide <text> <section id>: like "popup info", with a second button that opens the
+# picture guide at that section
+popup_guide() {
+  local text
+  text="$(printf '%b' "$1")"
+  [ "${WOWUP_NO_POPUPS:-0}" = 1 ] && return 0
+  [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || return 0
+  if command -v kdialog >/dev/null 2>&1; then
+    kdialog --title "$T_TITLE" --yes-label "$T_GUIDE_BUTTON" --no-label "OK" --yesno "$text" \
+      >/dev/null 2>&1 9>&- || return 0
+  elif command -v zenity >/dev/null 2>&1; then
+    text="${text//&/&amp;}"; text="${text//</&lt;}"; text="${text//>/&gt;}"
+    zenity --question --title "$T_TITLE" --no-wrap --ok-label "$T_GUIDE_BUTTON" --cancel-label "OK" \
+      --text "$text" >/dev/null 2>&1 9>&- || return 0
+  else
+    return 0
+  fi
+  open_guide "$2"
 }
 
 fail() {  # fail <German message> <short error code, so a photo of the message is enough>
@@ -1168,6 +1201,207 @@ EOF
 # with Gear Lever) would show a second "WowUp" next to the new one. They are moved, not deleted,
 # into $OLD_SHORTCUTS_DIR. Only shortcuts that start a WowUp or Spoken Manager AppImage directly
 # are touched, so "WowUp installieren" and the new shortcuts stay. Best effort.
+# The WoW-Helfer: the copy below must stay the same as helfer/wowup-helfer.sh (tests check it;
+# refresh it with python3 helfer/embed.py after changing that file)
+write_helfer() {
+  mkdir -p "$INSTALL_DIR" "$APPS_DIR" "$DESKTOP_DIR" || return 1
+  cat >"$HELFER.tmp" <<'HELFER_EOF' || return 1
+#!/usr/bin/env bash
+# WoW-Helfer: one small window with the things the player needs most (written by the WowUp
+# setup). Everything the player sees is German. Needs only bash, coreutils, curl and kdialog
+# (or zenity). Needs no admin rights and writes only inside the home folder.
+#
+# Every path below can be overridden by an environment variable of the same name (for tests).
+
+set -u
+
+INSTALL_DIR="${INSTALL_DIR:-$HOME/Applications}"
+LAUNCHER="${LAUNCHER:-$INSTALL_DIR/wowup-start.sh}"
+SPOKEN_LAUNCHER="${SPOKEN_LAUNCHER:-$INSTALL_DIR/spoken-start.sh}"
+APPIMAGE="${APPIMAGE:-$INSTALL_DIR/WowUp.AppImage}"
+SPOKEN_APPIMAGE="${SPOKEN_APPIMAGE:-$INSTALL_DIR/Spoken-Manager.AppImage}"
+STATE_DIR="${STATE_DIR:-$HOME/.local/share/wowup-setup}"
+SENDER="${SENDER:-$STATE_DIR/send-reports.sh}"
+OUTBOX="${OUTBOX:-$STATE_DIR/outbox}"
+LOG="${LOG:-$STATE_DIR/setup.log}"
+ADDON_FILE="${ADDON_FILE:-$STATE_DIR/addon-liste.txt}"
+DESKTOP_DIR="${DESKTOP_DIR:-$(xdg-user-dir DESKTOP 2>/dev/null || true)}"
+if [ -z "$DESKTOP_DIR" ] || [ "$DESKTOP_DIR" = "$HOME" ]; then
+  DESKTOP_DIR="$HOME/Desktop"
+fi
+ADDON_DESKTOP_FILE="${ADDON_DESKTOP_FILE:-$DESKTOP_DIR/WowUp-Addonliste.txt}"
+GUIDE_URL="${GUIDE_URL:-https://atomtomate.github.io/deck/}"
+GUIDE_ADDONS_URL="${GUIDE_ADDONS_URL:-https://atomtomate.github.io/deck/#addons}"
+SETUP_URL="${SETUP_URL:-https://github.com/Atomtomate/deck/releases/latest/download/install-wowup.sh}"
+
+TITLE="WoW-Helfer"
+MENU_WIDTH="${MENU_WIDTH:-640}"
+MENU_HEIGHT="${MENU_HEIGHT:-460}"
+
+# The same command as the Exec line of WowUp-installieren.desktop (the URL has no ' or special characters)
+SETUP_CMD="rm -f /tmp/wowup-setup.sh; if curl -fsSL --retry 3 --connect-timeout 20 --max-time 120 -o /tmp/wowup-setup.sh '$SETUP_URL' && grep -qx '# WOWUP-SETUP-END' /tmp/wowup-setup.sh; then bash /tmp/wowup-setup.sh; else echo 'Die Einrichtung konnte nicht geladen werden. Bitte prüfe die Internetverbindung und versuche es noch einmal.'; fi"
+
+T_PROMPT="Was möchtest du tun?"
+T_ADDONS="Addons in WowUp übernehmen"
+T_GUIDE="Anleitung mit Bildern öffnen"
+T_WOWUP="WowUp starten"
+T_SPOKEN="Deutsche Stimmen (Spoken Manager) starten"
+T_CHECK="Alles prüfen und reparieren"
+T_HELP="Hilfe anfordern"
+T_CLOSE="Schließen"
+T_MSG_COPIED="Die Addon-Liste ist kopiert. Gehe in WowUp so vor:
+
+⋮ → „Addons importieren/exportieren“ → „Import“ → „Einfügen“ → „Import“ → „Installieren“
+
+Die Anleitung mit Bildern ist im Browser geöffnet."
+T_MSG_NOCOPY="Die Liste konnte nicht kopiert werden. Du findest sie in der Datei „WowUp-Addonliste.txt“ auf dem Desktop. Die Anleitung mit Bildern ist im Browser geöffnet."
+T_MSG_HELP_SENT="Die Person, die das hier eingerichtet hat, hat eine Nachricht von dir bekommen und meldet sich bei dir."
+T_MSG_HELP_QUEUED="Die Nachricht ist fertig und wird gesendet, sobald das Steam Deck Internet hat. Die Person, die das hier eingerichtet hat, meldet sich dann bei dir."
+T_MSG_HELP_NONE="Die Nachricht konnte nicht gesendet werden. Bitte schick die Datei „WowUp-Protokoll.txt“ vom Desktop an die Person, die das hier eingerichtet hat."
+T_MSG_NODIALOG="Weder kdialog noch zenity ist installiert."
+
+HAVE_KDIALOG=0
+command -v kdialog >/dev/null 2>&1 && HAVE_KDIALOG=1
+HAVE_ZENITY=0
+command -v zenity >/dev/null 2>&1 && HAVE_ZENITY=1
+
+# Starts a program on its own, so this window can close while it keeps running
+detach() {
+  if command -v setsid >/dev/null 2>&1; then
+    setsid -f "$@" >/dev/null 2>&1 </dev/null
+  else
+    "$@" >/dev/null 2>&1 </dev/null &
+  fi
+  return 0
+}
+
+# Shows a short message
+msg() {  # msg <text>
+  if [ "$HAVE_KDIALOG" = 1 ]; then
+    kdialog --title "$TITLE" --msgbox "$1" >/dev/null 2>&1
+  elif [ "$HAVE_ZENITY" = 1 ]; then
+    zenity --info --title "$TITLE" --no-wrap --text "$1" >/dev/null 2>&1
+  else
+    echo "$1" >&2
+  fi
+  return 0
+}
+
+# Shows the menu and prints the chosen tag; fails if the window was closed or cancelled
+menu() {
+  if [ "$HAVE_KDIALOG" = 1 ]; then
+    kdialog --title "$TITLE" --geometry "${MENU_WIDTH}x${MENU_HEIGHT}" --menu "$T_PROMPT" \
+      1 "$T_ADDONS" 2 "$T_GUIDE" 3 "$T_WOWUP" 4 "$T_SPOKEN" 5 "$T_CHECK" 6 "$T_HELP" 7 "$T_CLOSE" 2>/dev/null
+  else
+    zenity --list --title "$TITLE" --text "$T_PROMPT" --width "$MENU_WIDTH" --height "$MENU_HEIGHT" \
+      --hide-header --column Nr --column Auswahl --hide-column 1 --print-column 1 \
+      1 "$T_ADDONS" 2 "$T_GUIDE" 3 "$T_WOWUP" 4 "$T_SPOKEN" 5 "$T_CHECK" 6 "$T_HELP" 7 "$T_CLOSE" 2>/dev/null
+  fi
+}
+
+# Same strategy as copy_to_clipboard in install-wowup.sh
+copy_to_clipboard() {  # copy_to_clipboard <file>
+  local text q
+  [ -s "$1" ] || return 1
+  text="$(cat "$1")"
+  # KDE's clipboard (Klipper runs inside the Plasma desktop on SteamOS)
+  for q in qdbus6 qdbus qdbus-qt6 qdbus-qt5; do
+    if command -v "$q" >/dev/null 2>&1 &&
+       "$q" org.kde.klipper /klipper setClipboardContents "$text" >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+  if command -v dbus-send >/dev/null 2>&1 &&
+     dbus-send --session --print-reply --dest=org.kde.klipper /klipper \
+       org.kde.klipper.klipper.setClipboardContents "string:$text" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1 &&
+     wl-copy <"$1" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ -n "${DISPLAY:-}" ] && command -v xclip >/dev/null 2>&1 &&
+     xclip -selection clipboard <"$1" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ -n "${DISPLAY:-}" ] && command -v xsel >/dev/null 2>&1 &&
+     xsel --clipboard --input <"$1" >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+do_addons() {
+  local src="$ADDON_FILE"
+  [ -s "$src" ] || src="$ADDON_DESKTOP_FILE"
+  local copied=0
+  copy_to_clipboard "$src" && copied=1
+  detach "$LAUNCHER"
+  detach xdg-open "$GUIDE_ADDONS_URL"
+  if [ "$copied" = 1 ]; then msg "$T_MSG_COPIED"; else msg "$T_MSG_NOCOPY"; fi
+}
+
+do_help() {
+  local name tmp free
+  if [ ! -x "$SENDER" ] || ! mkdir -p "$OUTBOX" 2>/dev/null; then
+    msg "$T_MSG_HELP_NONE"
+    return 0
+  fi
+  name="$(date '+%Y%m%d-%H%M%S')_status_warn.txt"
+  tmp="$OUTBOX/.$name.tmp"
+  free="$(df -h "$HOME" 2>/dev/null | awk 'NR==2 {print $4}')"
+  {
+    echo "Hilfe angefordert über den WoW-Helfer"
+    echo "Datum: $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "Freier Platz im Home-Ordner: ${free:-?}"
+    echo "WowUp-AppImage: $([ -f "$APPIMAGE" ] && echo ja || echo nein)"
+    echo "Spoken-Manager-AppImage: $([ -f "$SPOKEN_APPIMAGE" ] && echo ja || echo nein)"
+    echo "Start-Skript WowUp: $([ -x "$LAUNCHER" ] && echo ja || echo nein)"
+    echo "Start-Skript Spoken Manager: $([ -x "$SPOKEN_LAUNCHER" ] && echo ja || echo nein)"
+    uname -sr 2>/dev/null
+    grep -s -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release
+    if [ -f "$LOG" ]; then
+      echo
+      echo "--- ${LOG##*/} (Ende)"
+      tail -n 30 "$LOG"
+    fi
+  } >"$tmp" 2>&1 && mv -f "$tmp" "$OUTBOX/$name" || { rm -f "$tmp"; msg "$T_MSG_HELP_NONE"; return 0; }
+  # The sender deletes a report only once the server took it (it also exits 0 when it skips a
+  # run, e.g. while another send is going on), so the file itself says whether it went out
+  timeout 60 "$SENDER" >/dev/null 2>&1 </dev/null
+  if [ ! -e "$OUTBOX/$name" ]; then msg "$T_MSG_HELP_SENT"; else msg "$T_MSG_HELP_QUEUED"; fi
+}
+
+main() {
+  local choice
+  if [ "$HAVE_KDIALOG" = 0 ] && [ "$HAVE_ZENITY" = 0 ]; then
+    echo "$T_MSG_NODIALOG" >&2
+    return 1
+  fi
+  while true; do
+    choice="$(menu)" || break
+    case "$choice" in
+      1) do_addons ;;
+      2) detach xdg-open "$GUIDE_URL" ;;
+      3) detach "$LAUNCHER" ;;
+      4) detach "$SPOKEN_LAUNCHER" ;;
+      5) detach konsole --hold -e bash -c "$SETUP_CMD" ;;
+      6) do_help ;;
+      *) break ;;
+    esac
+  done
+  return 0
+}
+
+main
+HELFER_EOF
+  chmod +x "$HELFER.tmp" && mv -f "$HELFER.tmp" "$HELFER" || return 1
+  write_entry "$HELFER_MENU_ENTRY" "$DESKTOP_DIR/WoW-Helfer.desktop" "WoW-Helfer" \
+    "Hilfe für WowUp und World of Warcraft" "Addons übernehmen, Anleitung, reparieren, Hilfe anfordern" \
+    "$HELFER" "" help-contents || return 1
+  { kbuildsycoca6 || kbuildsycoca5; } >/dev/null 2>&1 || true
+}
+
 move_old_shortcuts() {
   local f
   for f in "$APPS_DIR"/*.desktop "$DESKTOP_DIR"/*.desktop; do
@@ -1476,6 +1710,7 @@ if [ "$SPOKEN_READY" = 1 ]; then
     warn "$T_WARN_SPOKEN_SETUP" SPOKEN-MENU
   fi
 fi
+write_helfer || warn "$T_WARN_HELFER" HELFER
 
 # --- 6. Start the Spoken Manager and WowUp, show the remaining steps -----------------
 if [ "${WOWUP_NO_START:-0}" != 1 ]; then
@@ -1485,7 +1720,7 @@ if [ "${WOWUP_NO_START:-0}" != 1 ]; then
   [ "$SPOKEN_READY" = 1 ] && check_spoken
 fi
 
-MESSAGE="$T_DONE$T_FIRST_RUN$T_WAGO"
+MESSAGE="$T_DONE$T_FIRST_RUN"
 if [ "${ADDON_COUNT:-0}" -gt 0 ] 2>/dev/null; then
   # The list goes on the clipboard for "Einfügen", and on the desktop in case that fails
   cp -f "$ADDON_FILE" "$ADDON_DESKTOP_FILE"
@@ -1505,7 +1740,7 @@ if [ -n "$WARN_TEXT" ]; then
   printf '%b\n' "${WARN_TEXT#'\n\n'}"
   MESSAGE="$T_DONE$WARN_TEXT${MESSAGE#"$T_DONE"}"
 fi
-popup info "$MESSAGE$T_KEEP_OPEN"
+popup_guide "$MESSAGE" wowup
 say "$T_CLOSE_WINDOW"
 exit 0
 # The launcher runs this script only if the next line arrived exactly like this (complete

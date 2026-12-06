@@ -18,7 +18,7 @@ runs there.
 On the server, as a user who may use sudo:
 
 ```bash
-rm -rf /tmp/deck && git clone https://github.com/Atomtomate/wow-forever-deck-setup /tmp/deck && sudo bash /tmp/deck/server/deploy.sh
+rm -rf /tmp/deck && git clone https://github.com/Atomtomate/deck /tmp/deck && sudo bash /tmp/deck/server/deploy.sh
 ```
 
 It takes the token from the checkout's `install-wowup.sh`, copies the receiver to

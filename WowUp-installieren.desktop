@@ -10,4 +10,4 @@ Name=WowUp installieren
 Comment=Installiert WowUp und verbindet es mit World of Warcraft
 Icon=system-software-install
 Terminal=false
-Exec=konsole --hold -e bash -c "rm -f /tmp/wowup-setup.sh; if curl -fsSL --retry 3 --connect-timeout 20 --max-time 120 -o /tmp/wowup-setup.sh 'https://github.com/Atomtomate/wow-forever-deck-setup/releases/latest/download/install-wowup.sh' && grep -qx '# WOWUP-SETUP-END' /tmp/wowup-setup.sh; then bash /tmp/wowup-setup.sh; else echo 'Die Einrichtung konnte nicht geladen werden. Bitte prüfe die Internetverbindung und versuche es noch einmal.'; fi"
+Exec=konsole --hold -e bash -c "rm -f /tmp/wowup-setup.sh; if curl -fsSL --retry 3 --connect-timeout 20 --max-time 120 -o /tmp/wowup-setup.sh 'https://github.com/Atomtomate/deck/releases/latest/download/install-wowup.sh' && grep -qx '# WOWUP-SETUP-END' /tmp/wowup-setup.sh; then bash /tmp/wowup-setup.sh; else echo 'Die Einrichtung konnte nicht geladen werden. Bitte prüfe die Internetverbindung und versuche es noch einmal.'; fi"

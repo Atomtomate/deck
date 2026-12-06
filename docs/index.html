@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WowUp auf dem Steam Deck</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231b2838'/%3E%3Ccircle cx='32' cy='32' r='16' fill='none' stroke='%23ff6a00' stroke-width='6'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%23ff6a00'/%3E%3C/svg%3E">
+<style>
+  :root{
+    --orange:#ff6a00;
+    --ink:#1a1f26;
+    --muted:#4a5560;
+    --bg:#f6f4ef;
+    --card:#ffffff;
+    --line:#cfd4da;
+  }
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{
+    margin:0;background:var(--bg);color:var(--ink);
+    font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+    font-size:21px;line-height:1.55;
+  }
+  .wrap{max-width:900px;margin:0 auto;padding:32px 20px 64px}
+  header{padding:24px 0 12px}
+  h1{font-size:40px;line-height:1.2;margin:0 0 12px}
+  .sub{font-size:23px;margin:0;color:var(--muted)}
+  .step{
+    background:var(--card);border:2px solid var(--line);border-radius:20px;
+    padding:28px;margin-top:36px;
+  }
+  .head{display:flex;align-items:center;gap:18px;margin-bottom:12px}
+  .num{
+    flex:none;width:64px;height:64px;border-radius:50%;
+    background:var(--orange);color:#111;font-weight:800;font-size:34px;
+    display:flex;align-items:center;justify-content:center;
+  }
+  h2{font-size:28px;line-height:1.25;margin:0}
+  .step p{margin:0 0 18px}
+  figure{margin:0 0 20px;min-width:0}
+  figure:last-child{margin-bottom:0}
+  figcaption{font-size:20px;margin-top:8px;color:var(--ink)}
+  img,svg.pic{display:block;max-width:100%;height:auto;border:1px solid #9aa3ad;border-radius:12px;background:#fff}
+  svg.pic{width:100%}
+  a img{cursor:zoom-in}
+  .pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px}
+  .pair figure{margin:0}
+  .btn{
+    display:flex;align-items:center;justify-content:center;text-align:center;
+    min-height:68px;padding:14px 28px;border-radius:16px;
+    background:var(--orange);color:#111;font-size:26px;font-weight:800;text-decoration:none;
+    border:3px solid #111;
+  }
+  .btn:hover{background:#ff8126}
+  a:focus-visible,.btn:focus-visible{outline:5px solid #0b57d0;outline-offset:4px}
+  a{color:#0b4fb8}
+  .small{font-size:19px;color:var(--muted);margin-top:14px}
+  .info{
+    background:#fff3e6;border:3px solid var(--orange);border-radius:16px;
+    padding:18px 22px;margin-top:24px;font-size:21px;
+  }
+  #hilfe{margin-top:48px;padding:0 4px}
+  #hilfe h2{margin-bottom:10px}
+  .muted{font-size:17px;color:var(--muted);margin-top:18px}
+  @media (max-width:700px){
+    body{font-size:20px}
+    h1{font-size:32px}
+    .step{padding:18px}
+    .pair{grid-template-columns:1fr}
+    .btn{width:100%;font-size:23px}
+    h2{font-size:26px}
+  }
+  @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>WowUp auf dem Steam Deck einrichten</h1>
+  <p class="sub">6 Schritte, etwa 10 Minuten. Danach laden die deutschen Stimmen von selbst.</p>
+</header>
+
+<main>
+
+<section class="step" id="desktop" aria-labelledby="h-desktop">
+  <div class="head"><span class="num" aria-hidden="true">1</span><h2 id="h-desktop">In den Desktop-Modus wechseln</h2></div>
+  <p>Steam-Taste drücken → „Ein/Aus“ → „Zum Desktop wechseln“.</p>
+  <svg class="pic" viewBox="0 0 800 360" role="img" aria-label="Schema des Steam-Menüs: links das Menü mit „Ein/Aus“ (Markierung 1), daneben ein kleines Fenster mit „Zum Desktop wechseln“ (Markierung 2)" font-family="system-ui,-apple-system,'Segoe UI',Roboto,Arial,sans-serif">
+    <rect width="800" height="360" rx="16" fill="#0e1620"/>
+    <rect x="24" y="20" width="300" height="320" rx="14" fill="#1b2838"/>
+    <g font-size="22" fill="#fff">
+      <rect x="40" y="36" width="268" height="40" rx="8" fill="#2a475e"/><text x="58" y="64">Startseite</text>
+      <rect x="40" y="84" width="268" height="40" rx="8" fill="#22384b"/><text x="58" y="112">Bibliothek</text>
+      <rect x="40" y="132" width="268" height="40" rx="8" fill="#22384b"/><text x="58" y="160">Store</text>
+      <rect x="40" y="180" width="268" height="40" rx="8" fill="#22384b"/><text x="58" y="208">Community</text>
+      <rect x="40" y="228" width="268" height="40" rx="8" fill="#22384b"/><text x="58" y="256">Einstellungen</text>
+      <rect x="40" y="276" width="268" height="40" rx="8" fill="#3a6182"/><text x="58" y="304" font-weight="700">Ein/Aus</text>
+    </g>
+    <path d="M308 296 H346" stroke="#8fb3d1" stroke-width="3" stroke-dasharray="6 5" fill="none"/>
+    <rect x="350" y="96" width="420" height="240" rx="14" fill="#2a475e" stroke="#4d7596" stroke-width="2"/>
+    <g font-size="22" fill="#fff">
+      <rect x="366" y="112" width="388" height="40" rx="8" fill="#1b2838"/><text x="384" y="140">Ruhezustand</text>
+      <rect x="366" y="160" width="388" height="40" rx="8" fill="#1b2838"/><text x="384" y="188">Neustart</text>
+      <rect x="366" y="208" width="388" height="48" rx="8" fill="#3a6182"/><text x="384" y="239" font-weight="700">Zum Desktop wechseln</text>
+      <rect x="366" y="264" width="388" height="40" rx="8" fill="#1b2838"/><text x="384" y="292">Herunterfahren</text>
+    </g>
+    <!-- Ring 1 -->
+    <rect x="36" y="272" width="276" height="48" rx="12" fill="none" stroke="#fff" stroke-width="9"/>
+    <rect x="36" y="272" width="276" height="48" rx="12" fill="none" stroke="#ff6a00" stroke-width="4"/>
+    <!-- Ring 2 -->
+    <rect x="362" y="204" width="396" height="56" rx="12" fill="none" stroke="#fff" stroke-width="9"/>
+    <rect x="362" y="204" width="396" height="56" rx="12" fill="none" stroke="#ff6a00" stroke-width="4"/>
+    <!-- Badges -->
+    <g font-weight="800" font-size="20" text-anchor="middle" fill="#111">
+      <circle cx="300" cy="274" r="17" fill="#ff6a00" stroke="#fff" stroke-width="3"/><text x="300" y="281">1</text>
+      <circle cx="744" cy="206" r="17" fill="#ff6a00" stroke="#fff" stroke-width="3"/><text x="744" y="213">2</text>
+    </g>
+  </svg>
+</section>
+
+<section class="step" id="laden" aria-labelledby="h-laden">
+  <div class="head"><span class="num" aria-hidden="true">2</span><h2 id="h-laden">Einrichtung herunterladen</h2></div>
+  <a class="btn" href="https://github.com/Atomtomate/deck/releases/latest/download/WowUp-installieren.desktop">⬇ WowUp-Einrichtung herunterladen</a>
+  <p class="small">Die Datei heißt „WowUp-installieren.desktop“ und landet im Ordner „Downloads“.</p>
+</section>
+
+<section class="step" id="starten" aria-labelledby="h-starten">
+  <div class="head"><span class="num" aria-hidden="true">3</span><h2 id="h-starten">Doppelklick auf die Datei</h2></div>
+  <p>Im Ordner „Downloads“ doppelt auf „WowUp installieren“ klicken. Kommt eine Sicherheitsfrage: „Fortfahren“ bzw. „Ausführen“.</p>
+  <svg class="pic" viewBox="0 0 800 400" role="img" aria-label="Schema eines Dateifensters „Downloads“ mit der Datei „WowUp installieren“ (Markierung 1) und einer Sicherheitsfrage mit dem Knopf „Fortfahren“ (Markierung 2)" font-family="system-ui,-apple-system,'Segoe UI',Roboto,Arial,sans-serif">
+    <rect width="800" height="400" rx="16" fill="#dfe3e8"/>
+    <rect x="20" y="16" width="760" height="368" rx="12" fill="#fff" stroke="#b5bcc4" stroke-width="2"/>
+    <path d="M20 28a12 12 0 0 1 12-12h736a12 12 0 0 1 12 12v32H20z" fill="#e9ecef"/>
+    <text x="400" y="45" font-size="20" font-weight="700" text-anchor="middle" fill="#1a1f26">Downloads</text>
+    <circle cx="48" cy="38" r="7" fill="#c7ccd2"/><circle cx="72" cy="38" r="7" fill="#c7ccd2"/>
+    <rect x="21" y="60" width="170" height="323" fill="#f1f3f5"/>
+    <g font-size="18" fill="#2b333b">
+      <text x="40" y="96">Persönlich</text>
+      <text x="40" y="132" font-weight="700">Downloads</text>
+      <text x="40" y="168">Dokumente</text>
+      <text x="40" y="204">Bilder</text>
+    </g>
+    <rect x="30" y="112" width="152" height="30" rx="6" fill="#3daee9" opacity=".25"/>
+    <!-- file icon -->
+    <path d="M250 110h52l24 24v66a8 8 0 0 1-8 8h-68a8 8 0 0 1-8-8v-82a8 8 0 0 1 8-8z" fill="#fff" stroke="#6b7580" stroke-width="3"/>
+    <path d="M302 110v24h24" fill="#e3e7eb" stroke="#6b7580" stroke-width="3"/>
+    <circle cx="288" cy="170" r="18" fill="#ff6a00"/>
+    <path d="M288 160v16m-8-8l8 8 8-8" stroke="#111" stroke-width="3.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="270" y="236" font-size="18" text-anchor="middle" fill="#1a1f26">WowUp</text>
+    <text x="270" y="258" font-size="18" text-anchor="middle" fill="#1a1f26">installieren</text>
+    <rect x="224" y="96" width="92" height="174" rx="12" fill="none" stroke="#fff" stroke-width="9"/>
+    <rect x="224" y="96" width="92" height="174" rx="12" fill="none" stroke="#ff6a00" stroke-width="4"/>
+    <!-- dialog -->
+    <rect x="400" y="130" width="360" height="210" rx="14" fill="#000" opacity=".12" transform="translate(4 6)"/>
+    <rect x="400" y="130" width="360" height="210" rx="14" fill="#fff" stroke="#8a939c" stroke-width="2"/>
+    <text x="424" y="170" font-size="21" font-weight="700" fill="#1a1f26">Sicherheitsfrage</text>
+    <text x="424" y="204" font-size="18" fill="#2b333b">Diese Datei ausführen?</text>
+    <rect x="420" y="256" width="148" height="52" rx="10" fill="#3daee9"/>
+    <text x="494" y="289" font-size="20" font-weight="700" text-anchor="middle" fill="#0b1620">Fortfahren</text>
+    <rect x="584" y="256" width="156" height="52" rx="10" fill="#eceff2" stroke="#9aa3ad" stroke-width="2"/>
+    <text x="662" y="289" font-size="20" text-anchor="middle" fill="#1a1f26">Abbrechen</text>
+    <rect x="414" y="250" width="160" height="64" rx="14" fill="none" stroke="#fff" stroke-width="9"/>
+    <rect x="414" y="250" width="160" height="64" rx="14" fill="none" stroke="#ff6a00" stroke-width="4"/>
+    <g font-weight="800" font-size="20" text-anchor="middle" fill="#111">
+      <circle cx="226" cy="98" r="17" fill="#ff6a00" stroke="#fff" stroke-width="3"/><text x="226" y="105">1</text>
+      <circle cx="574" cy="252" r="17" fill="#ff6a00" stroke="#fff" stroke-width="3"/><text x="574" y="259">2</text>
+    </g>
+  </svg>
+  <p class="small" style="color:var(--ink);font-size:21px;margin-top:18px;margin-bottom:0">Ein schwarzes Fenster arbeitet jetzt ein paar Minuten. Einfach warten.</p>
+</section>
+
+<section class="step" id="wowup" aria-labelledby="h-wowup">
+  <div class="head"><span class="num" aria-hidden="true">4</span><h2 id="h-wowup">WowUp öffnet sich: zweimal bestätigen</h2></div>
+  <div class="pair">
+    <figure>
+      <a href="img/berechtigungen.png"><img src="img/berechtigungen.png" alt="Fenster ‚Einrichtung der WowUp-Berechtigungen‘ mit markiertem Knopf ‚Bestätigen‘" loading="lazy" width="1060" height="390"></a>
+      <figcaption>„Bestätigen“</figcaption>
+    </figure>
+    <figure>
+      <a href="img/wago.png"><img src="img/wago.png" alt="Datenschutz-Fenster von Wago mit markiertem Knopf ‚Accept‘" loading="lazy" width="1120" height="600"></a>
+      <figcaption>Blauer Knopf rechts („Accept“ / „Akzeptieren“)</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="step" id="addons" aria-labelledby="h-addons">
+  <div class="head"><span class="num" aria-hidden="true">5</span><h2 id="h-addons">Addons übernehmen</h2></div>
+  <p>Die Liste ist schon kopiert. Nur noch klicken:</p>
+  <figure>
+    <a href="img/menue.png"><img src="img/menue.png" alt="WowUp mit dem Menü ⋮ oben rechts und dem Eintrag ‚Addons importieren/exportieren‘" loading="lazy" width="840" height="290"></a>
+    <figcaption>① ⋮ oben rechts → ② „Addons importieren/exportieren“</figcaption>
+  </figure>
+  <figure>
+    <a href="img/import.png"><img src="img/import.png" alt="Import-Fenster in WowUp mit den Knöpfen ‚Import‘, ‚Einfügen‘ und ‚Import‘" loading="lazy" width="700" height="530"></a>
+    <figcaption>① „Import“ → ② „Einfügen“ → ③ „Import“</figcaption>
+  </figure>
+  <figure>
+    <a href="img/installieren.png"><img src="img/installieren.png" alt="WowUp mit dem markierten Knopf ‚Installieren‘" loading="lazy" width="660" height="760"></a>
+    <figcaption>„Installieren“ – die Addons laden jetzt.</figcaption>
+  </figure>
+  <p class="small">Erscheint bei „Einfügen“ nichts? Auf dem Desktop „WoW-Helfer“ öffnen → „Addons in WowUp übernehmen“.</p>
+</section>
+
+<section class="step" id="fertig" aria-labelledby="h-fertig">
+  <div class="head"><span class="num" aria-hidden="true">6</span><h2 id="h-fertig">Stimmen laden lassen, dann spielen</h2></div>
+  <div class="info" role="note">
+    <strong>Deutsche Stimmen:</strong> Das Steam Deck am besten eine Stunde im Desktop-Modus lassen. So lange lädt der „Spoken Manager“ die Stimmen (etwa 2,7 GB) von selbst.
+  </div>
+  <p>Danach auf dem Desktop doppelt auf „Zurück zum Gaming-Modus“ klicken und WoW wie immer starten.</p>
+</section>
+
+</main>
+
+<footer id="hilfe">
+  <h2>Hilfe</h2>
+  <p>Auf dem Desktop liegt der „WoW-Helfer“: Addons übernehmen, alles reparieren, Hilfe anfordern.</p>
+  <p class="muted">Hinweis: Nach jeder Einrichtung, bei Startproblemen, solange die Stimmen laden und bei „Hilfe anfordern“ geht automatisch ein technischer Bericht an die Person, die das hier eingerichtet hat, damit Probleme aus der Ferne behoben werden können.</p>
+</footer>
+
+</div>
+</body>
+</html>
