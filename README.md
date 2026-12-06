@@ -32,10 +32,22 @@ missing it reopens itself in Konsole instead.
 When the home folder (setup) or the drive with World of Warcraft (German voices) is short of
 space, the setup offers the biggest installed Steam games on that drive in a list (size, last
 played, whether saves are in the Steam Cloud; kdialog's "checklist" has no tick boxes on Plasma 6,
-a click highlights a line, so the question says so). Each game the player picks goes through
-Steam's own uninstall (`steam://uninstall/<appid>`, so Steam asks once more); the setup waits for
-its manifest to disappear and measures again. Nothing is uninstalled unless picked, and
-cancelling just ends the setup (or skips the voices) with the usual message.
+a click highlights a line, so the question says so). Nothing is uninstalled unless picked, and
+cancelling just ends the setup (or skips the voices) with the usual message. A picked game is
+always removed:
+
+1. Steam open: Steam's own uninstall (`steam://uninstall/<appid>`, Steam asks once more). The
+   setup waits up to 90 s for the game's manifest to disappear.
+2. Steam not open, or it did not uninstall: the setup closes Steam (`steam -shutdown`, then
+   TERM, and KILL only 20 s later, so Steam cannot keep the game in its list; never when the
+   setup itself was started from Steam), and `helper.py remove-game`
+   deletes the manifest, the game folder, its shader cache, workshop items and unfinished
+   downloads. Proton saves (`compatdata`, where WoW itself lives too) and Steam Cloud data stay.
+   Steam is reopened in the tray, also when the setup is interrupted.
+   `remove-game` refuses anything that is not plainly one game's own real folder inside the
+   library: empty or path-like folder names, links (also a linked `steamapps` or `common`),
+   missing folders, folders two games share, WoW and Steam's tools, manifests that do not match
+   their file name. Refusing touches nothing.
 
 The setup's closing message has a button "Anleitung mit Bildern" that opens the guide at the
 WowUp step; the helper links to the addon step. The page's sections have fixed ids

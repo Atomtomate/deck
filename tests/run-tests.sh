@@ -356,17 +356,23 @@ check "the installed Manager is kept" grep -q "die vorhandene Version bleibt" "$
 run_setup "$SCRIPT" "$ROOT/run4c.log"   # back to a clean state for the next tests
 
 echo "== Test 4d: too little space (a fake full disk), and freeing it by uninstalling a game"
-# Stand-ins: df answers with the free space written in $FAKE_DF/{home,sd}; steam "uninstalls"
-# (deletes the manifest and the game folder and gives its size back to its drive); kdialog
-# answers the game list from KDIALOG_CHECKLIST (CANCEL = "Abbrechen"); dbus-send logs.
+# Stand-ins: df answers with the free space written in $FAKE_DF/{home,sd}, plus the size of
+# every listed game whose folder is gone; steam "uninstalls" (deletes the manifest and the game
+# folder) unless FAKE_STEAM_REFUSE=1, and -shutdown ends the fake Steam (a copy of sleep named
+# fakesteam) unless FAKE_STEAM_STUCK=1; kdialog answers the game list from KDIALOG_CHECKLIST
+# (CANCEL = "Abbrechen"); dbus-send logs.
 STUBS2="$ROOT/stubs-space"; FAKE_DF="$ROOT/df"; mkdir -p "$STUBS2" "$FAKE_DF"
 cat >"$STUBS2/df" <<'EOF'
 #!/bin/bash
 [ "$1" = -Pk ] || exec /bin/df "$@"
 m=home mp=/home
 case "$2" in "$FAKE_SD"*) m=sd mp=/run/media/sdcard ;; esac
+free=$(cat "$FAKE_DF_DIR/$m")
+if [ -f "$FAKE_DF_DIR/games-$m" ]; then
+  while read -r kb dir; do [ -e "$dir" ] || free=$((free + kb)); done <"$FAKE_DF_DIR/games-$m"
+fi
 echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
-echo "/dev/fake-$m 100000000 1 $(cat "$FAKE_DF_DIR/$m") 50% $mp"
+echo "/dev/fake-$m 100000000 1 $free 50% $mp"
 EOF
 cat >"$STUBS2/kdialog" <<'EOF'
 #!/bin/bash
@@ -385,30 +391,34 @@ printf '%s\n' "$*" >>"$STUB_LOG/dbus.log"; printf 'dbus-send %s\n' "$*" >>"$STUB
 EOF
 cat >"$STUBS2/steam" <<'EOF'
 #!/usr/bin/env python3
-import os, re, shutil, sys
+import os, re, shutil, subprocess, sys
 url = sys.argv[-1]
 open(os.environ["STUB_LOG"] + "/steam.log", "a").write(url + "\n")
+if url == "-shutdown" and os.environ.get("FAKE_STEAM_STUCK") != "1":
+    subprocess.run(["pkill", "-x", "fakesteam"])
 m = re.match(r"steam://uninstall/(\d+)$", url)
 if not m or os.environ.get("FAKE_STEAM_REFUSE") == "1":
     sys.exit(0)
 for lib in os.environ["FAKE_LIBS"].split(":"):
     f = os.path.join(lib, "steamapps", "appmanifest_%s.acf" % m.group(1))
     if os.path.exists(f):
-        t = open(f, encoding="utf-8").read()
-        kb = int(re.search(r'"SizeOnDisk"\s+"(\d+)"', t).group(1)) // 1024
-        inst = re.search(r'"installdir"\s+"([^"]+)"', t).group(1)
+        inst = re.search(r'"installdir"\s+"([^"]+)"', open(f, encoding="utf-8").read()).group(1)
+        subprocess.run(["chmod", "-R", "u+rwx", os.path.join(lib, "steamapps", "common", inst)])
         shutil.rmtree(os.path.join(lib, "steamapps", "common", inst), ignore_errors=True)
         os.remove(f)
-        drive = os.path.join(os.environ["FAKE_DF_DIR"], "sd" if lib.startswith(os.environ["FAKE_SD"]) else "home")
-        free = int(open(drive).read())
-        open(drive, "w").write(str(free + kb))
 EOF
+cp /bin/sleep "$ROOT/fakesteam"
+steam_on() { "$ROOT/fakesteam" 600 >/dev/null 2>&1 </dev/null & sleep 0.3; }
+steam_off() { pkill -x fakesteam; sleep 0.3; }
+steam_is_on() { pgrep -x fakesteam >/dev/null; }
 cp "$ROOT/stubs/xdg-open" "$STUBS2/xdg-open"
 chmod +x "$STUBS2"/*
 
 make_games() {  # a home library and the SD card's, a few games, a tool, a last-played date
+  chmod -R u+rwx "$STEAM/steamapps/common" 2>/dev/null
   rm -rf "$STEAM/steamapps"/appmanifest_*.acf "$STEAM/steamapps/common" "$STEAM/userdata" \
-         "$SD/steamapps"/appmanifest_*.acf "$SD/steamapps/common"
+         "$STEAM/steamapps/compatdata/1001" "$STEAM/steamapps/shadercache/1001" "$STEAM/steamapps/workshop/content/1001" \
+         "$SD/steamapps"/appmanifest_*.acf "$SD/steamapps/common" "$FAKE_DF"/games-*
   mkdir -p "$STEAM/steamapps/common" "$SD/steamapps/common"
   printf '"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"%s"\n\t}\n\t"1"\n\t{\n\t\t"path"\t\t"%s"\n\t}\n}\n' \
     "$STEAM" "$SD" >"$STEAM/steamapps/libraryfolders.vdf"
@@ -416,11 +426,23 @@ make_games() {  # a home library and the SD card's, a few games, a tool, a last-
     mkdir -p "$1/steamapps/common/$4" && echo x >"$1/steamapps/common/$4/game.bin"
     printf '"AppState"\n{\n\t"appid"\t\t"%s"\n\t"name"\t\t"%s"\n\t"StateFlags"\t\t"4"\n\t"installdir"\t\t"%s"\n\t"SizeOnDisk"\t\t"%s"\n}\n' \
       "$2" "$3" "$4" "$(( $5 * 1024 ))" >"$1/steamapps/appmanifest_$2.acf"
+    case "$1" in "$SD"*) echo "$5 $1/steamapps/common/$4" >>"$FAKE_DF/games-sd" ;;
+                 *) echo "$5 $1/steamapps/common/$4" >>"$FAKE_DF/games-home" ;; esac
   }
   game "$STEAM" 1001 "Großes Spiel" "Big Game" 20971520            # 20 GB
   game "$STEAM" 1002 "Kleines Spiel" "Small Game" 2097152           # 2 GB
   game "$STEAM" 1493710 "Proton Experimental" "Proton - Experimental" 1048576
   game "$SD" 2001 "Spiel auf der SD-Karte" "SD Game" 10485760
+  # the big game's Proton prefix (saves), shader cache and a workshop item
+  mkdir -p "$STEAM/steamapps/compatdata/1001/pfx" "$STEAM/steamapps/shadercache/1001" \
+           "$STEAM/steamapps/workshop/content/1001/77"
+  echo save >"$STEAM/steamapps/compatdata/1001/pfx/save.dat"
+  echo x >"$STEAM/steamapps/common/Big Game/readonly.bin"; chmod a-w "$STEAM/steamapps/common/Big Game/readonly.bin"
+  mkdir -p "$STEAM/steamapps/common/Big Game/locked" && echo x >"$STEAM/steamapps/common/Big Game/locked/f"
+  chmod a-w "$STEAM/steamapps/common/Big Game/locked"
+  mkdir -p "$STEAM/steamapps/common/Big Game/noread/deeper" && echo x >"$STEAM/steamapps/common/Big Game/noread/deeper/f"
+  chmod 000 "$STEAM/steamapps/common/Big Game/noread"
+  chmod 000 "$STEAM/steamapps/common/Big Game"
   mkdir -p "$STEAM/userdata/123/config" "$STEAM/userdata/123/1001/remote"
   printf '"UserLocalConfigStore"\n{\n"Software"\n{\n"Valve"\n{\n"Steam"\n{\n"apps"\n{\n"1001"\n{\n"LastPlayed"\t"1741000000"\n}\n}\n}\n}\n}\n}\n' \
     >"$STEAM/userdata/123/config/localconfig.vdf"
@@ -432,6 +454,7 @@ run_space() {  # run_space <logfile> <free KB at home> <free KB on the SD card> 
   env -i HOME="$FAKE_HOME" PATH="$STUBS2:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 DISPLAY=:99 TZ=UTC \
     STUB_LOG="$ROOT" FAKE_DF_DIR="$FAKE_DF" FAKE_SD="$SD" FAKE_LIBS="$STEAM:$SD" \
     WOWUP_SEARCH_ROOTS="$FAKE_HOME:$SD" WOWUP_NO_START=1 WOWUP_NO_POPUPS=0 WOWUP_UNINSTALL_WAIT=4 \
+    WOWUP_STEAM_PROC=fakesteam WOWUP_STEAM_CLOSE_WAIT=3 \
     "$@" bash "$SCRIPT" >"$log" 2>&1
 }
 before() {  # before <first pattern> <second pattern>: both in calls.log, the first one earlier
@@ -453,7 +476,7 @@ run_space "$ROOT/run4j.log" 2000000 50000000 WOWUP_NO_POPUPS=1; rc=$?
 check "under 3.5 GB for the voices: the setup still finishes (exit $rc)" test "$rc" -eq 0
 check "  with the Hinweis SPOKEN-SPACE" grep -q '^Ergebnis: OK mit Hinweisen (SPOKEN-SPACE)$' "$REPORT"
 
-# Home full: the player picks a game, Steam uninstalls it, the setup goes on
+# Home full, Steam closed: the player picks a game, the setup deletes it, the setup goes on
 run_space "$ROOT/run4k.log" 500000 50000000 KDIALOG_CHECKLIST=1001; rc=$?
 check "home full, a game picked: the setup goes on and finishes (exit $rc)" \
   bash -c "[ $rc -eq 0 ] && grep -q '^Ergebnis: OK$' '$REPORT'"
@@ -466,20 +489,106 @@ check "  the biggest game first, with size, last played and cloud saves" \
   grep -q "1001 Großes Spiel – 20,0 GB, zuletzt gespielt 03.2025, Spielstände in der Steam Cloud off 1002 Kleines Spiel – 2,0 GB, nie gespielt off$" "$ROOT/kdialog.log"
 check "  Proton (a tool) is not offered" bash -c "! grep -q 'Proton' '$ROOT/kdialog.log'"
 check "  the SD card's game is not offered (it would free the wrong drive)" bash -c "! grep -q 'SD-Karte' '$ROOT/kdialog.log'"
-check "  Steam was asked to uninstall the picked game, and only that one" \
+check "  Steam is closed, so it is neither started nor asked" test ! -e "$ROOT/steam.log"
+check "  the game's manifest and folder are gone (read-only and unreadable parts too), the others stay" \
+  bash -c "[ ! -e '$STEAM/steamapps/appmanifest_1001.acf' ] && [ ! -e '$STEAM/steamapps/common/Big Game' ] && [ -e '$STEAM/steamapps/appmanifest_1002.acf' ] && [ -e '$STEAM/steamapps/common/Small Game/game.bin' ] && [ -e '$SD/steamapps/appmanifest_2001.acf' ]"
+check "  its shader cache and workshop items are gone" \
+  bash -c "[ ! -e '$STEAM/steamapps/shadercache/1001' ] && [ ! -e '$STEAM/steamapps/workshop/content/1001' ]"
+check "  its Proton saves stay" test -f "$STEAM/steamapps/compatdata/1001/pfx/save.dat"
+check "  the library's common folder keeps its permissions"   bash -c "[ \"\$(stat -c %a '$STEAM/steamapps/common')\" = \"\$(stat -c %a '$SD/steamapps/common')\" ]"
+check "  the player sees what happens" grep -q "„Großes Spiel“ wird gelöscht …" "$ROOT/run4k.log"
+check "  the report names the deleted game" grep -q "Gelöscht, um Platz zu schaffen: Großes Spiel (Steam-App 1001;" "$REPORT"
+
+# Steam open and it uninstalls: Steam is left alone
+make_games; steam_on
+run_space "$ROOT/run4k2.log" 500000 50000000 KDIALOG_CHECKLIST=1001; rc=$?
+check "Steam open, Steam uninstalls: the setup finishes (exit $rc)" bash -c "[ $rc -eq 0 ] && grep -q '^Ergebnis: OK$' '$REPORT'"
+check "  Steam was asked to uninstall the picked game, and nothing else" \
   bash -c "[ \"\$(cat '$ROOT/steam.log')\" = 'steam://uninstall/1001' ]"
-check "  the game is gone, the others stay" \
-  bash -c "[ ! -e '$STEAM/steamapps/appmanifest_1001.acf' ] && [ -e '$STEAM/steamapps/appmanifest_1002.acf' ] && [ -e '$SD/steamapps/appmanifest_2001.acf' ]"
+check "  Steam stays open" steam_is_on
 check "  the report names the uninstalled game" grep -q "Deinstalliert, um Platz zu schaffen: Großes Spiel (Steam-App 1001)" "$REPORT"
+steam_off
 
 make_games
 run_space "$ROOT/run4l.log" 500000 50000000 KDIALOG_CHECKLIST=CANCEL; rc=$?
 check "home full, „Abbrechen“: stops with SPACE, nothing uninstalled (exit $rc)" \
   bash -c "[ $rc -eq 1 ] && grep -q 'Fehlercode: SPACE' '$ROOT/run4l.log' && [ ! -e '$ROOT/steam.log' ]"
-run_space "$ROOT/run4m.log" 500000 50000000 KDIALOG_CHECKLIST=1002 FAKE_STEAM_REFUSE=1; rc=$?
-check "Steam does not uninstall: stops with SPACE after waiting (exit $rc)" \
-  bash -c "[ $rc -eq 1 ] && grep -q '„Kleines Spiel“ wurde nicht deinstalliert' '$ROOT/run4m.log' && [ -e '$STEAM/steamapps/appmanifest_1002.acf' ]"
-check "  it asks a second time, then gives up" test "$(grep -c -- '--checklist' "$ROOT/kdialog.log")" -eq 2
+# Steam open but it does not uninstall (no answer, or "Abbrechen" there): the setup closes
+# Steam, deletes the game itself and opens Steam again
+make_games; steam_on
+run_space "$ROOT/run4m.log" 500000 50000000 KDIALOG_CHECKLIST=1001 FAKE_STEAM_REFUSE=1 WOWUP_GUI=1; rc=$?
+check "Steam does not uninstall: the setup deletes the game and finishes (exit $rc)" \
+  bash -c "[ $rc -eq 0 ] && grep -q '^Ergebnis: OK$' '$REPORT' && [ ! -e '$STEAM/steamapps/appmanifest_1001.acf' ] && [ ! -e '$STEAM/steamapps/common/Big Game' ]"
+check "  the window says so, on two lines" bash -c "grep -qx '.*setLabelText string:Steam hat „Großes Spiel“ nicht deinstalliert\.' '$ROOT/dbus.log' && grep -qx 'Die Einrichtung schließt Steam kurz und löscht das Spiel selbst\.' '$ROOT/dbus.log'"
+check "  Steam was asked to close first, and opened again after" \
+  bash -c "[ \"\$(tr '\n' ' ' <'$ROOT/steam.log')\" = 'steam://uninstall/1001 -shutdown -silent ' ]"
+check "  the other game stays" test -e "$STEAM/steamapps/common/Small Game/game.bin"
+check "  the question came once (one game was enough)" test "$(grep -c -- '--checklist' "$ROOT/kdialog.log")" -eq 1
+steam_off
+
+# Steam does not uninstall and does not close when asked: it is ended, then the same
+make_games; steam_on
+run_space "$ROOT/run4m2.log" 500000 50000000 KDIALOG_CHECKLIST=1002 FAKE_STEAM_REFUSE=1 FAKE_STEAM_STUCK=1; rc=$?
+check "Steam stuck: it is ended, the game deleted, the setup finishes (exit $rc)" \
+  bash -c "[ $rc -eq 0 ] && ! pgrep -x fakesteam >/dev/null && [ ! -e '$STEAM/steamapps/appmanifest_1002.acf' ]"
+steam_off
+
+# Started from inside Steam (a shortcut or Game Mode): closing Steam would end the setup, so
+# only Steam's own uninstall is used
+make_games; steam_on
+run_space "$ROOT/run4m3.log" 500000 50000000 KDIALOG_CHECKLIST=1001 FAKE_STEAM_REFUSE=1 SteamAppId=4242; rc=$?
+check "started from Steam, Steam does not uninstall: stops with SPACE (exit $rc)" \
+  bash -c "[ $rc -eq 1 ] && grep -q 'läuft aus Steam heraus' '$ROOT/run4m3.log'"
+check "  Steam was neither closed nor ended, the game is still there" \
+  bash -c "pgrep -x fakesteam >/dev/null && ! grep -q -- -shutdown '$ROOT/steam.log' && [ -e '$STEAM/steamapps/appmanifest_1001.acf' ] && [ -d '$STEAM/steamapps/common/Big Game' ]"
+steam_off
+
+# A broken manifest whose folder points outside the library: nothing is deleted
+make_games
+mkdir -p "$ROOT/outside" && echo keep >"$ROOT/outside/keep.txt"
+printf '"AppState"\n{\n\t"appid"\t\t"1003"\n\t"name"\t\t"Kaputtes Spiel"\n\t"StateFlags"\t\t"4"\n\t"installdir"\t\t"../.."\n\t"SizeOnDisk"\t\t"40000000000"\n}\n' \
+  >"$STEAM/steamapps/appmanifest_1003.acf"
+run_space "$ROOT/run4v.log" 500000 50000000 KDIALOG_CHECKLIST=1003; rc=$?
+check "a manifest pointing outside the library: refused, stops with SPACE (exit $rc)" \
+  bash -c "[ $rc -eq 1 ] && grep -q 'nicht gelöscht: ungültiger Spielordner' '$ROOT/run4v.log' && grep -q '„Kaputtes Spiel“ konnte nicht gelöscht werden' '$ROOT/run4v.log'"
+check "  nothing at all was deleted" \
+  bash -c "[ -e '$STEAM/steamapps/appmanifest_1003.acf' ] && [ -d '$STEAM/steamapps/common/Big Game' ] && [ -e '$STEAM/steamapps/common/Small Game/game.bin' ] && [ -e '$STEAM/steamapps/libraryfolders.vdf' ] && [ -e '$ROOT/outside/keep.txt' ]"
+
+# remove-game on its own: everything that is not plainly one game's own folder is refused
+RG="$ROOT/rg/lib/steamapps"; rm -rf "$ROOT/rg"; mkdir -p "$RG/common/Shared" "$RG/common/Real"
+ln -s "$ROOT/outside" "$RG/common/Linked"
+rg_manifest() {  # rg_manifest <appid> <name> <installdir>
+  printf '"AppState"\n{\n\t"appid"\t\t"%s"\n\t"name"\t\t"%s"\n\t"StateFlags"\t\t"4"\n\t"installdir"\t\t"%s"\n}\n' \
+    "$1" "$2" "$3" >"$RG/appmanifest_$1.acf"
+}
+rg_refused() {  # rg_refused <appid>: exit 2, and the manifest is still there
+  python3 "$STATE/helper.py" remove-game "$RG/appmanifest_$1.acf" >"$ROOT/rg.out" 2>&1
+  [ $? -eq 2 ] && [ -e "$RG/appmanifest_$1.acf" ]
+}
+rg_manifest 11 "Leer" "";              check "remove-game refuses an empty folder name" rg_refused 11
+rg_manifest 12 "Punkt" ".";            check "  … the library's common folder itself" rg_refused 12
+rg_manifest 13 "Pfad" "Real/../..";     check "  … a path instead of a folder name" rg_refused 13
+rg_manifest 14 "Link" "Linked";        check "  … a folder that is a link (and leaves its target alone)" bash -c "$(declare -f rg_refused); RG='$RG' STATE='$STATE' ROOT='$ROOT'; rg_refused 14 && [ -e '$ROOT/outside/keep.txt' ] && [ -L '$RG/common/Linked' ]"
+rg_manifest 15 "A" "Shared"; rg_manifest 16 "B" "Shared"
+check "  … a folder two games share" bash -c "$(declare -f rg_refused); RG='$RG' STATE='$STATE' ROOT='$ROOT'; rg_refused 15 && [ -d '$RG/common/Shared' ]"
+rg_manifest 17 "World of Warcraft" "Real"; check "  … World of Warcraft" bash -c "$(declare -f rg_refused); RG='$RG' STATE='$STATE' ROOT='$ROOT'; rg_refused 17 && [ -d '$RG/common/Real' ]"
+rm -f "$RG/appmanifest_17.acf"
+rg_manifest 18 "Falsch" "Real"; sed -i 's/"18"/"99"/' "$RG/appmanifest_18.acf"
+check "  … a manifest whose app number does not match its file name" rg_refused 18
+rg_manifest 20 "Fehlt" "Missing";      check "  … a game whose folder is missing (no space would be freed)" rg_refused 20
+mkdir -p "$ROOT/rg/lib2/steamapps" "$ROOT/rg/shared/Music"; ln -s "$ROOT/rg/shared" "$ROOT/rg/lib2/steamapps/common"
+printf '"AppState"\n{\n\t"appid"\t\t"21"\n\t"name"\t\t"Musik"\n\t"StateFlags"\t\t"4"\n\t"installdir"\t\t"Music"\n}\n' >"$ROOT/rg/lib2/steamapps/appmanifest_21.acf"
+check "  … a library whose common folder is a link" \
+  bash -c "python3 '$STATE/helper.py' remove-game '$ROOT/rg/lib2/steamapps/appmanifest_21.acf' >/dev/null 2>&1; [ \$? -eq 2 ] && [ -d '$ROOT/rg/shared/Music' ]"
+rg_manifest 22 "Gross" "Real"; rg_manifest 23 "Klein" "real"
+check "  … a folder two games share, also when they differ only in case" rg_refused 22
+rm -f "$RG/appmanifest_22.acf" "$RG/appmanifest_23.acf"
+check "  … a file that is not a manifest" bash -c "echo x >'$RG/notes.acf'; python3 '$STATE/helper.py' remove-game '$RG/notes.acf' >/dev/null 2>&1; [ \$? -eq 2 ] && [ -e '$RG/notes.acf' ]"
+rm -f "$RG"/appmanifest_1[1-8].acf "$RG"/appmanifest_20.acf
+rg_manifest 19 "Echt" "Real"
+check "  and deletes a plain game" bash -c "python3 '$STATE/helper.py' remove-game '$RG/appmanifest_19.acf' >/dev/null && [ ! -e '$RG/appmanifest_19.acf' ] && [ ! -e '$RG/common/Real' ] && [ -e '$ROOT/outside/keep.txt' ]"
+rm -rf "$ROOT/rg" "$ROOT/outside"
+make_games
 rm -f "$STEAM/steamapps"/appmanifest_100[12].acf
 run_space "$ROOT/run4n.log" 500000 50000000 KDIALOG_CHECKLIST=2001; rc=$?
 check "home full, games only on the SD card: no list, stops with SPACE (exit $rc)" \
@@ -509,12 +618,14 @@ check "the bar moves step by step to the end" \
   bash -c "grep -q 'string:value variant:int32:3' '$ROOT/dbus.log' && grep -q 'string:value variant:int32:6' '$ROOT/dbus.log'"
 check "it closes before the closing message" before "ProgressDialog.close" "--yesno"
 check "no line about closing a black window" bash -c "! grep -q 'schwarze Fenster' '$ROOT/run4q.log'"
-make_games
+make_games; steam_on
 run_space "$ROOT/run4r.log" 500000 50000000 WOWUP_GUI=1 KDIALOG_CHECKLIST=1001; rc=$?
 check "freeing space with the window open: setup finishes (exit $rc)" test "$rc" -eq 0
 check "  while the question is open, the window says why" \
   grep -qx ".*setLabelText string:Für die Einrichtung ist auf dem Steam Deck zu wenig Platz frei\." "$ROOT/dbus.log"
 check "  then it tells the player to confirm in Steam, on two lines" bash -c "grep -qx '.*setLabelText string:Steam fragt jetzt, ob „Großes Spiel“ deinstalliert werden soll\.' '$ROOT/dbus.log' && grep -qx 'Bitte dort auf „Deinstallieren“ klicken\.' '$ROOT/dbus.log'"
+steam_off
+make_games
 run_space "$ROOT/run4s.log" 500000 50000000 WOWUP_GUI=1 KDIALOG_CHECKLIST=CANCEL; rc=$?
 check "an error closes the window before the error message (exit $rc)" \
   bash -c "[ $rc -eq 1 ] && grep -q 'ProgressDialog.close' '$ROOT/calls.log'"
@@ -526,8 +637,11 @@ env -i HOME="$FAKE_HOME" PATH="$NOKD:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 
   WOWUP_GUI=1 WOWUP_NO_START=1 bash "$SCRIPT" >"$ROOT/run4t.log" 2>&1
 check "without kdialog the setup moves into a terminal window" grep -qx -- "--hold -e bash $SCRIPT" "$ROOT/konsole.log"
 # clean state for the next tests
+steam_off 2>/dev/null
+chmod -R u+rwx "$STEAM/steamapps/common" 2>/dev/null
 rm -rf "$STEAM/steamapps"/appmanifest_*.acf "$STEAM/steamapps/common" "$STEAM/userdata" "$STEAM/steamapps/libraryfolders.vdf" \
-       "$SD/steamapps"/appmanifest_*.acf "$SD/steamapps/common"
+       "$STEAM/steamapps/compatdata/1001" "$STEAM/steamapps/shadercache/1001" "$STEAM/steamapps/workshop/content/1001" \
+       "$SD/steamapps"/appmanifest_*.acf "$SD/steamapps/common" "$FAKE_DF"/games-*
 run_setup "$SCRIPT" "$ROOT/run4u.log"
 
 echo "== Test 5: a second setup while one is running"

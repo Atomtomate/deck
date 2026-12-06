@@ -52,6 +52,8 @@
 #   WOWUP_NO_START=1    do not start WowUp at the end (also skips the start check)
 #   WOWUP_NO_POPUPS=1   show messages in the terminal only
 #   WOWUP_REPORT_URL    send reports here instead of REPORT_URL
+#   WOWUP_STEAM_ROOT, WOWUP_UNINSTALL_WAIT, WOWUP_STEAM_CLOSE_WAIT, WOWUP_STEAM_PROC
+#                       freeing space (see the settings below)
 
 set -uo pipefail
 
@@ -115,9 +117,15 @@ WOWUP_PINNED_VERSION=""   # e.g. "2.25.5" to install exactly that release; empty
 WOWUP_LANGUAGE="de"
 MIN_FREE_KB=1000000       # both AppImages, a temporary copy and some room to spare
 # When space is short, the setup offers to uninstall one or two big Steam games on that drive
-# (Steam does it, after its own question; they can be installed again from the library)
+# (they can be installed again from the library). With Steam open, Steam uninstalls the game
+# after its own question. If it has not done so after UNINSTALL_WAIT, or Steam is not open, the
+# setup deletes the game itself: Steam is closed first (so it cannot keep the game in its list),
+# then the manifest and the game folder go; Proton saves (compatdata) stay. Steam reopens after.
 STEAM_ROOT="${WOWUP_STEAM_ROOT:-$HOME/.local/share/Steam}"
-UNINSTALL_WAIT="${WOWUP_UNINSTALL_WAIT:-300}"   # seconds to wait for Steam to uninstall a game
+UNINSTALL_WAIT="${WOWUP_UNINSTALL_WAIT:-90}"       # seconds to wait for Steam to uninstall a game
+STEAM_CLOSE_WAIT="${WOWUP_STEAM_CLOSE_WAIT:-30}"   # seconds Steam gets to close by itself
+STEAM_PROC="${WOWUP_STEAM_PROC:-steam}"            # the Steam client's process name
+STEAM_CLOSED=0                                     # 1 while the setup has Steam closed
 # Spoken Manager: its electron-builder update feed (a GitHub release that always has the newest)
 SPOKEN_FEED="https://github.com/rusty-key/spoken-wow/releases/download/manager-latest"
 SPOKEN_API="https://api.github.com/repos/rusty-key/spoken-wow/releases/tags/manager-latest"
@@ -201,7 +209,12 @@ T_GAME_CLOUD="Spielstände in der Steam Cloud"
 T_SPACE_LOW="Zu wenig Platz frei: %s frei, gebraucht werden %s."
 T_SPACE_STEAM="Steam fragt jetzt, ob „%s“ deinstalliert werden soll.\nBitte dort auf „Deinstallieren“ klicken."
 T_SPACE_GONE="Deinstalliert, um Platz zu schaffen: %s (Steam-App %s)"
-T_SPACE_NOT_GONE="„%s“ wurde nicht deinstalliert (Steam hat nicht reagiert, oder es wurde abgebrochen)."
+T_SPACE_SELF="Steam hat „%s“ nicht deinstalliert.\nDie Einrichtung schließt Steam kurz und löscht das Spiel selbst."
+T_SPACE_DELETING="„%s“ wird gelöscht …"
+T_SPACE_DELETED="Gelöscht, um Platz zu schaffen: %s (Steam-App %s; Steam zeigt das Spiel jetzt als nicht installiert)"
+T_SPACE_NOT_GONE="„%s“ konnte nicht gelöscht werden."
+T_STEAM_NOT_CLOSED="Steam ließ sich nicht schließen, deshalb wurde „%s“ nicht gelöscht."
+T_SPACE_IN_STEAM="„%s“ wurde nicht deinstalliert. (Die Einrichtung läuft aus Steam heraus und schließt Steam deshalb nicht.)"
 T_SPACE_NO_GAMES="Auf diesem Laufwerk gibt es keine Steam-Spiele, die deinstalliert werden könnten."
 T_SPACE_DECLINED="Kein Spiel zum Deinstallieren ausgewählt."
 T_ERR_RUNNING="Die Einrichtung läuft schon in einem anderen Fenster.\n\nBitte warte, bis sie dort fertig ist."
@@ -356,29 +369,135 @@ pick_games() {
   fi
 }
 
-steam_uninstall() {  # steam_uninstall <appid> <name> <appmanifest>: Steam asks, then uninstalls
-  local waited=0 text
-  text="$(printf "$T_SPACE_STEAM" "$2")"
-  info "$text"
-  progress_text "$text"
-  if command -v steam >/dev/null 2>&1; then
-    (steam "steam://uninstall/$1" >/dev/null 2>&1 </dev/null 9>&- &)
+# The Steam client's processes of this user, and its steam.sh wrapper (read from /proc, so no
+# extra tool is needed)
+steam_pids() {
+  local d c
+  for d in /proc/[0-9]*; do
+    [ -O "$d" ] || continue
+    read -r c 2>/dev/null <"$d/comm" || continue
+    case "$c" in "$STEAM_PROC"|"$STEAM_PROC.sh") echo "${d#/proc/}" ;; esac
+  done
+  return 0
+}
+steam_running() { [ -n "$(steam_pids)" ]; }
+
+# The setup was started from inside Steam (a shortcut, or Game Mode): closing Steam would end it
+started_from_steam() { [ -n "${SteamGameId:-}${SteamAppId:-}" ] || [ "${XDG_CURRENT_DESKTOP:-}" = gamescope ]; }
+
+# steam_bg <args>: runs the steam command in the background in its own process group, so
+# end_steam_helpers can stop it (a request still starting up could otherwise open a new Steam)
+STEAM_HELPERS=""
+steam_bg() {
+  if command -v setsid >/dev/null 2>&1; then
+    setsid steam "$@" >/dev/null 2>&1 </dev/null 9>&- &
   else
-    (xdg-open "steam://uninstall/$1" >/dev/null 2>&1 </dev/null 9>&- &)
+    steam "$@" >/dev/null 2>&1 </dev/null 9>&- &
   fi
-  while [ -e "$3" ] && [ "$waited" -lt "$UNINSTALL_WAIT" ]; do sleep 2; waited=$((waited + 2)); done
-  if [ -e "$3" ]; then
-    info "$(printf "$T_SPACE_NOT_GONE" "$2")"
-    return 1
+  STEAM_HELPERS="$STEAM_HELPERS $!"
+}
+end_steam_helpers() {
+  local p
+  for p in $STEAM_HELPERS; do
+    kill -KILL -- "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null
+  done
+  STEAM_HELPERS=""
+  return 0
+}
+
+# close_steam: asks Steam to quit, and ends it if it does not (TERM lets it save its settings;
+# KILL only if it is still there 20 s later). 0 = Steam is closed.
+close_steam() {
+  local waited=0 sig pids
+  steam_running || return 0
+  STEAM_CLOSED=1
+  command -v steam >/dev/null 2>&1 && steam_bg -shutdown
+  while steam_running && [ "$waited" -lt "$STEAM_CLOSE_WAIT" ]; do sleep 1; waited=$((waited + 1)); done
+  end_steam_helpers
+  for sig in TERM KILL; do
+    pids="$(steam_pids)"
+    [ -n "$pids" ] || break
+    # shellcheck disable=SC2086
+    kill -s "$sig" $pids 2>/dev/null
+    waited=0
+    while steam_running && [ "$waited" -lt 20 ]; do sleep 1; waited=$((waited + 1)); done
+  done
+  steam_running && return 1
+  sleep 2   # its helper processes end with it
+  return 0
+}
+
+# reopen_steam: starts Steam again (in the tray, as it runs on the desktop) if the setup closed it
+reopen_steam() {
+  [ "$STEAM_CLOSED" = 1 ] || return 0
+  STEAM_CLOSED=0
+  command -v steam >/dev/null 2>&1 || return 0
+  if command -v setsid >/dev/null 2>&1; then
+    setsid -f steam -silent >/dev/null 2>&1 </dev/null 9>&-
+  else
+    (steam -silent >/dev/null 2>&1 </dev/null 9>&- &)
   fi
-  sleep 2   # Steam may still be deleting the last files
-  info "$(printf "$T_SPACE_GONE" "$2" "$1")"
+  return 0
+}
+
+# steam_uninstall <appid> <name> <appmanifest>: 0 = the game is gone. With Steam open, Steam
+# uninstalls it (after its own question). If Steam has not done so after UNINSTALL_WAIT, or is
+# not open, the setup deletes the game itself (helper.py remove-game, with Steam closed).
+steam_uninstall() {
+  local waited=0 text
+  if steam_running || started_from_steam; then
+    text="$(printf "$T_SPACE_STEAM" "$2")"
+    info "$text"
+    progress_text "$text"
+    if command -v steam >/dev/null 2>&1; then
+      steam_bg "steam://uninstall/$1"
+    else
+      (xdg-open "steam://uninstall/$1" >/dev/null 2>&1 </dev/null 9>&- &)
+    fi
+    while [ -e "$3" ] && [ "$waited" -lt "$UNINSTALL_WAIT" ]; do sleep 2; waited=$((waited + 2)); done
+    if [ ! -e "$3" ]; then
+      sleep 2   # Steam may still be deleting the last files
+      info "$(printf "$T_SPACE_GONE" "$2" "$1")"
+      return 0
+    fi
+    if started_from_steam; then
+      info "$(printf "$T_SPACE_IN_STEAM" "$2")"
+      return 1
+    fi
+    text="$(printf "$T_SPACE_SELF" "$2")"
+    info "$text"
+    progress_text "$text"
+    if ! close_steam; then
+      info "$(printf "$T_STEAM_NOT_CLOSED" "$2")"
+      return 1
+    fi
+    if [ ! -e "$3" ]; then   # Steam finished just before it closed
+      info "$(printf "$T_SPACE_GONE" "$2" "$1")"
+      return 0
+    fi
+  else
+    text="$(printf "$T_SPACE_DELETING" "$2")"
+    info "$text"
+    progress_text "$text"
+  fi
+  if python3 "$PY" remove-game "$3" && [ ! -e "$3" ]; then
+    info "$(printf "$T_SPACE_DELETED" "$2" "$1")"
+    return 0
+  fi
+  info "$(printf "$T_SPACE_NOT_GONE" "$2")"
+  return 1
 }
 
 # free_up_space <path> <KB needed> <reason>: if the drive with <path> has less free than needed,
 # offers the biggest installed Steam games on that same drive for uninstalling (two rounds at
-# most). 0 = enough space now (or unknown), 1 = still too little.
+# most). 0 = enough space now (or unknown), 1 = still too little. Reopens Steam if it closed it.
 free_up_space() {
+  local rc=0
+  free_up_space_rounds "$@" || rc=$?
+  reopen_steam
+  return "$rc"
+}
+free_up_space_rounds() {
   local path="$1" need="$2" free mnt round id name kb last cloud lib manifest picked
   free="$(free_kb "$path")"
   [ -n "$free" ] && [ "$free" -lt "$need" ] 2>/dev/null || return 0
@@ -1221,7 +1340,7 @@ def _read_vdf_file(path):
     try:
         with open(path, "rb") as f:
             raw = f.read()
-        return parse_vdf(raw.decode("utf-8", "replace"))
+        return parse_vdf(raw.decode("utf-8", "surrogateescape"))
     except Exception:
         return {}
 
@@ -1341,7 +1460,7 @@ def _scan_manifest(lib, mpath):
         except Exception:
             size = 0
     if not name:
-        name = installdir or appid
+        name = _clean(installdir) or appid
     return {"appid": appid, "name": name, "size_kb": size // 1024,
             "library": lib, "manifest": mpath}
 
@@ -1374,6 +1493,92 @@ def cmd_steam_games(steam_root):
         ]))
 
 
+def _rmtree(path):
+    """Deletes a real folder (links inside are removed, never followed). True = it is gone."""
+    def retry(func, p, _exc):
+        # read-only or unreadable parts: make them usable for the owner (never the folder that
+        # holds the one being deleted), then try a removal again; the next pass does the rest
+        for q in ((p,) if p == path else (os.path.dirname(p), p)):
+            try:
+                if not os.path.islink(q):
+                    os.chmod(q, 0o700)
+            except Exception:
+                pass
+        if func in (os.unlink, os.remove, os.rmdir):
+            try:
+                func(p)
+            except Exception:
+                pass
+    for _ in range(5):
+        if not os.path.lexists(path):
+            return True
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(path, onexc=retry)
+            else:
+                shutil.rmtree(path, onerror=retry)
+        except Exception:
+            pass
+    return not os.path.lexists(path)
+
+
+def cmd_remove_game(manifest):
+    """Deletes an installed Steam game the way an uninstall does, for when Steam does not:
+    the manifest first (so Steam sees the game as not installed), then the game folder, its
+    shader cache, workshop items and unfinished downloads. Proton saves (compatdata) and
+    Steam Cloud data stay. Refuses anything that is not plainly one game's own folder.
+    Steam must be closed. Exit 0 = gone, 1 = parts are left, 2 = refused (nothing touched)."""
+    def refuse(why):
+        print("nicht gelöscht: " + why)
+        sys.exit(2)
+    mpath = os.path.abspath(manifest)
+    sa = os.path.dirname(mpath)
+    m = re.fullmatch(r"appmanifest_(\d+)\.acf", os.path.basename(mpath))
+    if not m or os.path.basename(sa) != "steamapps" or os.path.islink(mpath) or not os.path.isfile(mpath):
+        refuse("keine Manifestdatei eines Steam-Spiels: " + mpath)
+    appid = m.group(1)
+    state = get_ci(_read_vdf_file(mpath), "AppState")
+    if not isinstance(state, dict) or str(get_ci(state, "appid", "")).strip() != appid:
+        refuse("das Manifest passt nicht zur Steam-App " + appid)
+    name = _clean(get_ci(state, "name", "") or "")
+    inst = get_ci(state, "installdir", "")
+    if not isinstance(inst, str) or inst in ("", ".", "..") or "/" in inst or "\0" in inst:
+        refuse("ungültiger Spielordner im Manifest: %r" % (inst,))
+    if appid in _EXCLUDED_APPIDS or _EXCLUDED_NAME_RE.search(name) or _WOW_RE.search(name) or _WOW_RE.search(inst):
+        refuse("ein Steam-Werkzeug oder World of Warcraft: " + (name or inst))
+    for fn in sorted(os.listdir(sa)):
+        if fn == os.path.basename(mpath) or not (fn.startswith("appmanifest_") and fn.endswith(".acf")):
+            continue
+        other = get_ci(_read_vdf_file(os.path.join(sa, fn)), "AppState")
+        # (casefold: SD cards with exFAT do not tell "Game" from "game")
+        if isinstance(other, dict) and str(get_ci(other, "installdir", "") or "").casefold() == inst.casefold():
+            refuse("der Ordner gehört auch zu " + fn)
+    common = os.path.join(sa, "common")
+    target = os.path.join(common, inst)
+    if os.path.islink(sa) or os.path.islink(common):
+        refuse("steamapps oder common ist eine Verknüpfung (das legt Steam nie so an): " + common)
+    if os.path.islink(target):
+        refuse("der Spielordner ist eine Verknüpfung: " + target)
+    if not os.path.isdir(target):
+        refuse("der Spielordner fehlt (es würde kein Platz frei): " + target)
+    if os.path.dirname(os.path.realpath(target)) != os.path.realpath(common):
+        refuse("der Spielordner liegt nicht in " + common)
+    os.remove(mpath)
+    gone = _rmtree(target)
+    for extra in (os.path.join(sa, "shadercache", appid), os.path.join(sa, "workshop", "content", appid),
+                  os.path.join(sa, "downloading", appid), os.path.join(sa, "temp", appid)):
+        if not os.path.islink(extra):
+            _rmtree(extra)
+    try:
+        os.remove(os.path.join(sa, "workshop", "appworkshop_%s.acf" % appid))
+    except OSError:
+        pass
+    if not gone:
+        print("Reste blieben übrig in " + target)
+        sys.exit(1)
+    print("gelöscht: " + target + " (Proton-Spielstände in compatdata/%s bleiben)" % appid)
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(errors="surrogateescape")
     commands = {
@@ -1391,6 +1596,7 @@ if __name__ == "__main__":
         "bundle-list": cmd_bundle_list,
         "bundle-install": cmd_bundle_install,
         "steam-games": cmd_steam_games,
+        "remove-game": cmd_remove_game,
     }
     commands[sys.argv[1]](*sys.argv[2:])
 PY
@@ -1933,6 +2139,7 @@ write_report() {  # write_report <exit code>
 # EXIT trap: the report is written however the setup ends
 finish() {
   trap '' PIPE   # the terminal may be closed already
+  reopen_steam
   progress_close
   [ "$REPORT_WRITTEN" = 1 ] || write_report "$1"
   [ -n "$WORK" ] && rm -rf "$WORK"
